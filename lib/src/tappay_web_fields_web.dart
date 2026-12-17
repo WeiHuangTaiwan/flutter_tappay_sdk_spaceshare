@@ -63,7 +63,9 @@ class _TapPayWebFieldsViewState extends State<TapPayWebFieldsView> {
   bool _reportedValid = false;
   int _mountSerial = 0;
   web.ResizeObserver? _sizeObserver;
-  double _contentHeight = 210;
+  // Two 62px rows, two 12px gaps and the 77px expiry / security row.
+  // The observer replaces this estimate once the localized form is mounted.
+  double _contentHeight = 225;
   bool _dark = false;
 
   @override
@@ -154,15 +156,15 @@ class _TapPayWebFieldsViewState extends State<TapPayWebFieldsView> {
     final nameWrapper = web.HTMLDivElement()..className = 'ss-tp-field';
     final nameLabel = web.HTMLDivElement()
       ..className = 'ss-tp-label'
-      ..textContent = labels.name;
+      ..textContent = widget.inline ? copy.nameLabel : labels.name;
     _name = web.HTMLInputElement()
       ..className = 'ss-tp-name'
-      ..placeholder = widget.inline ? copy.name : labels.namePlaceholder
+      ..placeholder = widget.inline ? copy.nameHint : labels.namePlaceholder
       ..maxLength = 45
       ..autocapitalize = 'words'
       ..spellcheck = false;
     _name!.setAttribute('autocomplete', 'cc-name');
-    if (widget.inline) _name!.setAttribute('aria-label', labels.name);
+    if (widget.inline) _name!.setAttribute('aria-label', copy.nameLabel);
     _name!.addEventListener(
       'input',
       ((web.Event _) => _emitValidity()).toJS,
@@ -277,7 +279,7 @@ class _TapPayWebFieldsViewState extends State<TapPayWebFieldsView> {
           ':focus': <String, String>{'color': textColor},
           if (widget.inline)
             '::placeholder': <String, String>{
-              'color': _dark ? '#b0b4bc' : '#6a7078',
+              'color': _dark ? '#b3b3b3' : '#595959',
             },
           '.invalid': <String, String>{'color': '#b42318'},
         },
@@ -475,41 +477,50 @@ const _fieldCss = '''
 @media(max-width:480px) { .ss-tappay-fields .ss-tp-grid { gap:10px; } }
 ''';
 
-({String name, String expiry, String security}) _inlineLabels(String locale) =>
-    switch (locale.replaceAll('-', '_')) {
-      'zh_Hant' => (
-          name: '請依卡片填寫，例如 WEI CHEN',
-          expiry: '有效期限',
-          security: '3 或 4 碼'
-        ),
-      'zh_Hans' => (
-          name: '请按卡片填写，例如 WEI CHEN',
-          expiry: '有效期',
-          security: '3 或 4 位'
-        ),
-      'ja' => (name: 'カード記載の英字氏名', expiry: '有効期限', security: '3〜4 桁'),
-      'ko' => (
-          name: '카드에 적힌 이름 (예: WEI CHEN)',
-          expiry: '유효기간',
-          security: '3~4자리'
-        ),
-      _ => (
-          name: 'As on card, e.g. WEI CHEN',
-          expiry: 'Expiry',
-          security: '3–4 digits'
-        ),
-    };
+({String nameLabel, String nameHint, String expiry, String security})
+    _inlineLabels(String locale) => switch (locale.replaceAll('-', '_')) {
+          'zh_Hant' => (
+              nameLabel: '持卡人姓名',
+              nameHint: '請依卡片填寫，例如 WEI CHEN',
+              expiry: '有效期限',
+              security: '3 或 4 碼'
+            ),
+          'zh_Hans' => (
+              nameLabel: '持卡人姓名',
+              nameHint: '请按卡片填写，例如 WEI CHEN',
+              expiry: '有效期',
+              security: '3 或 4 位'
+            ),
+          'ja' => (
+              nameLabel: 'カード名義人',
+              nameHint: 'カード記載の氏名',
+              expiry: '有効期限',
+              security: '3～4 桁'
+            ),
+          'ko' => (
+              nameLabel: '카드 소지자 이름',
+              nameHint: '카드에 적힌 이름 (예: WEI CHEN)',
+              expiry: '유효기간',
+              security: '3~4자리'
+            ),
+          _ => (
+              nameLabel: 'Name on card',
+              nameHint: 'As on card, e.g. WEI CHEN',
+              expiry: 'Expiry',
+              security: '3–4'
+            ),
+        };
 
 // Scope all layout changes to the inline variant. The card inputs themselves
 // remain the original TapPay frames. Errors occupy their own line below.
 const _inlineCss = '''
 .ss-tp-inline {
-  --tp-fill:#f6f7f8; --tp-ink:#171717; --tp-label:#404346; --tp-hint:#6a7078;
-  --tp-focus:#171717; --tp-active:#fff; --tp-error:#b42318;
+  --tp-fill:#f6f7f8; --tp-ink:#171717; --tp-label:#404040; --tp-hint:#595959;
+  --tp-error:#b42318;
 }
 .ss-tp-inline.ss-tp-dark {
-  --tp-fill:#26282c; --tp-ink:#f5f5f5; --tp-label:#e6e8ec; --tp-hint:#b0b4bc;
-  --tp-focus:#f9fafb; --tp-active:#1e2023; --tp-error:#ffaaa4;
+  --tp-fill:#26282c; --tp-ink:#f5f5f5; --tp-label:#d4d4d4; --tp-hint:#b3b3b3;
+  --tp-error:#ffaaa4;
 }
 .ss-tp-inline .ss-tp-content { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; }
 .ss-tp-inline .ss-tp-grid { gap:12px; }
@@ -522,6 +533,8 @@ const _inlineCss = '''
 .ss-tp-inline .ss-tp-panel .ss-tp-frame {
   min-height:29px; border:0; border-radius:0; background:transparent; box-shadow:none;
 }
+.ss-tp-inline .ss-tp-grid .ss-tp-panel { padding-inline:12px; flex:1; }
+.ss-tp-inline .ss-tp-grid .ss-tp-panel .ss-tp-frame { min-height:44px; }
 .ss-tp-inline .ss-tp-host, .ss-tp-inline .ss-tp-name {
   height:29px; padding:0; min-width:0; color:var(--tp-ink); font-size:16px;
 }
@@ -534,7 +547,7 @@ const _inlineCss = '''
 }
 .ss-tp-inline .ss-tp-error { color:var(--tp-error); margin:5px 8px 0; }
 .ss-tp-inline .ss-tp-panel:focus-within, .ss-tp-inline .ss-tp-panel:has(.tappay-field-focus) {
-  color:var(--tp-ink); background:var(--tp-active); box-shadow:inset 0 0 0 1.5px var(--tp-focus);
+  box-shadow:inset 0 0 0 1.5px var(--tp-ink);
 }
 .ss-tp-inline .ss-tp-panel:has(.ss-tp-invalid) { box-shadow:inset 0 0 0 1.5px var(--tp-error); }
 /* Preserve entered details when the device changes theme mid-checkout. */

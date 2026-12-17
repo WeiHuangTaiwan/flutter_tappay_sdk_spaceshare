@@ -140,19 +140,28 @@ void main() {
       expect(content.querySelectorAll('.ss-tp-field').length, 4);
       expect(content.querySelectorAll('.ss-tp-grid .ss-tp-field').length, 2);
       expect(content.querySelectorAll('.ss-tp-frame .ss-tp-host').length, 3);
-      expect(content.textContent, contains('有效期限'));
+      expect(content.querySelectorAll('.ss-tp-label').length, 4);
+      expect(content.querySelector('.ss-tp-hint'), isNull);
+      final labels = content.querySelectorAll('.ss-tp-label');
+      expect([for (int i = 0; i < 4; i++) labels.item(i)!.textContent],
+          ['卡號', '持卡人姓名', '有效期限', '安全碼']);
       final name = web.document.querySelector('.ss-tappay-fields .ss-tp-name')!
           as web.HTMLInputElement;
       final rows = content.querySelectorAll('.ss-tp-field');
       web.DOMRect box(int index) =>
           (rows.item(index)! as web.HTMLElement).getBoundingClientRect();
-      expect(box(0).bottom, lessThanOrEqualTo(box(1).top));
-      expect(box(1).bottom, lessThanOrEqualTo(box(2).top));
+      expect(box(0).width, equals(content.getBoundingClientRect().width));
+      expect(box(1).width, equals(box(0).width));
+      expect(box(1).top - box(0).bottom, 12);
+      expect(box(2).top - box(1).bottom, 12);
+      expect(box(2).width, equals(box(3).width));
+      expect(box(2).height, equals(box(3).height));
+      expect(box(3).left - box(2).right, 12);
       expect(box(2).top, equals(box(3).top));
       expect(box(2).right, lessThan(box(3).left));
       expect(content.scrollWidth, lessThanOrEqualTo(content.clientWidth));
       expect(name.placeholder, contains('WEI CHEN'));
-      expect(name.getAttribute('aria-label'), '持卡人英文姓名');
+      expect(name.getAttribute('aria-label'), '持卡人姓名');
       for (final key in ['number', 'expirationDate', 'ccv']) {
         final entry = fields!.getProperty<JSObject>(key.toJS);
         expect(
