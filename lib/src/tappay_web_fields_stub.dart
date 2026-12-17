@@ -13,6 +13,7 @@ class TapPayWebFieldsView extends StatelessWidget {
     required this.appKey,
     required this.isSandbox,
     required this.localeCode,
+    this.inline = false,
     this.onValidityChanged,
     this.onLoadError,
   });
@@ -22,6 +23,9 @@ class TapPayWebFieldsView extends StatelessWidget {
   final String appKey;
   final bool isSandbox;
   final String localeCode;
+
+  /// Fits the hosted fields to their content inside a scrolling checkout.
+  final bool inline;
   final ValueChanged<bool>? onValidityChanged;
   final ValueChanged<String>? onLoadError;
 
