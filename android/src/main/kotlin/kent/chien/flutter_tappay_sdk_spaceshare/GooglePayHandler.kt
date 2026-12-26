@@ -1,387 +1,203 @@
 package kent.chien.flutter_tappay_sdk_spaceshare
 
-import android.Manifest
 import android.app.Activity
-import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
-import android.util.Log
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
-import com.google.android.gms.common.api.Status
+import android.os.Handler
+import android.os.Looper
 import com.google.android.gms.wallet.AutoResolveHelper
 import com.google.android.gms.wallet.PaymentData
 import com.google.android.gms.wallet.TransactionInfo
 import com.google.android.gms.wallet.WalletConstants
 import io.flutter.plugin.common.PluginRegistry
-import kent.chien.flutter_tappay_sdk_spaceshare.models.TapPaySdkCommonResult
+import java.math.BigDecimal
+import java.util.Locale
 import tech.cherri.tpdirect.api.TPDCard
 import tech.cherri.tpdirect.api.TPDConsumer
 import tech.cherri.tpdirect.api.TPDGooglePay
 import tech.cherri.tpdirect.api.TPDMerchant
-import tech.cherri.tpdirect.callback.TPDGetPrimeFailureCallback
-import tech.cherri.tpdirect.callback.TPDGooglePayGetPrimeSuccessCallback
 
-class GooglePayHandler(
-  private val context: Context
-) : PluginRegistry.ActivityResultListener, PluginRegistry.RequestPermissionsResultListener {
+private val main by lazy { Handler(Looper.getMainLooper()) }
+internal typealias WalletReply = (Map<String, Any?>) -> Unit
 
-  companion object {
-    const val REQUEST_READ_PHONE_STATE: Int = 101
-    const val LOAD_GOOGLE_PAY_DATA_REQUEST_CODE: Int = 102
+private fun failure(message: String, status: Int? = null) =
+  mapOf("success" to false, "message" to message, "status" to status, "prime" to null)
 
-    interface GooglePayCheckCallback {
-      fun onGooglePayCheck(result: TapPaySdkCommonResult)
-    }
+/** Owns a single wallet operation. Flutter dispatches calls and activity results on the main thread. */
+internal class GooglePayHandler(
+  private val requests: WalletRequests = WalletRequests()
+) : PluginRegistry.ActivityResultListener {
+  private var activity: Activity? = null
+  private var wallet: TPDGooglePay? = null
 
-    interface GooglePayPaymentCallback {
-      fun onGooglePayResult(result: GooglePayPaymentResult)
-    }
-
-    data class GooglePayPaymentResult(
-      val success: Boolean,
-      val message: String?,
-      val prime: String?,
-    ) {
-      fun toHashMap(): HashMap<String, Any?> {
-        val resultHashMap = HashMap<String, Any?>()
-        resultHashMap["success"] = success
-        resultHashMap["message"] = message
-        resultHashMap["prime"] = prime
-        return resultHashMap
-      }
-    }
-  }
-
-  private lateinit var activity: Activity
-  private lateinit var tpdGooglePay: TPDGooglePay
-
-  private var merchantName: String = ""
-  private var cardTypes: List<String> = emptyList()
-  private var authMethods: List<String> = emptyList()
-  private var isPhoneNumberRequired: Boolean = false
-  private var isBillingAddressRequired: Boolean = false
-  private var isEmailRequired: Boolean = false
-  private var googlePayCheckCallback: GooglePayCheckCallback? = null
-  private var googlePayPaymentCallback: GooglePayPaymentCallback? = null
-
-  private var hasPermission: Boolean = false
-  private var isGooglePayAvailable: Boolean = false
-
-  fun setActivity(activity: Activity) {
+  fun attach(activity: Activity) {
     this.activity = activity
   }
 
-  fun isAvailable(): Boolean {
-    return isGooglePayAvailable
+  fun detach() {
+    activity = null
+    reset("Google Pay activity detached. Initialize Google Pay again.")
   }
 
-  fun initGooglePay(
+  fun reset(reason: String) {
+    wallet = null
+    requests.pending?.finish(failure(reason))
+  }
+
+  fun initialize(
     merchantName: String?,
-    cardTypes: List<String>? = arrayOf(
-      "visa",
-      "masterCard",
-      "amex",
-      "jcb",
-      "unionPay"
-    ).toList(),
-    authMethods: List<String>? = arrayOf(
-      "cryptogram3DS",
-      "panOnly"
-    ).toList(),
-    isPhoneNumberRequired: Boolean? = false,
-    isBillingAddressRequired: Boolean? = false,
-    isEmailRequired: Boolean? = false,
-    googlePayCallback: GooglePayCheckCallback?
+    cardTypes: List<String>?,
+    authMethods: List<String>?,
+    phoneRequired: Boolean,
+    shippingRequired: Boolean,
+    emailRequired: Boolean,
+    reply: WalletReply
   ) {
-    if (merchantName != null) {
-      this.merchantName = merchantName
-    }
-    if (cardTypes != null) {
-      this.cardTypes = cardTypes
-    }
-    if (authMethods != null) {
-      this.authMethods = authMethods
-    }
-    if (isPhoneNumberRequired != null) {
-      this.isPhoneNumberRequired = isPhoneNumberRequired
-    }
-    if (isBillingAddressRequired != null) {
-      this.isBillingAddressRequired = isBillingAddressRequired
-    }
-    if (isEmailRequired != null) {
-      this.isEmailRequired = isEmailRequired
-    }
-    this.googlePayCheckCallback = googlePayCallback
-
-    if (checkGooglePayPermission()) {
-      if (merchantName.isNullOrEmpty()) {
-        triggerCallback(
-          TapPaySdkCommonResult(
-            false,
-            "Missing required parameters \"merchantName\" for \"initGooglePay\" method."
-          )
-        )
-        return
+    val host = activity ?: return reply(failure("Google Pay requires an attached activity."))
+    val request = requests.begin(reply) ?: return
+    wallet = null
+    val networks = cardTypes.orEmpty().mapNotNull {
+      when (it) {
+        "visa" -> TPDCard.CardType.Visa
+        "masterCard" -> TPDCard.CardType.MasterCard
+        "amex", "americanExpress" -> TPDCard.CardType.AmericanExpress
+        "jcb" -> TPDCard.CardType.JCB
+        "unionPay" -> TPDCard.CardType.UnionPay
+        else -> null
       }
-
-      val supportCardTypes = convertCardTypes(cardTypes)
-      if (supportCardTypes.isEmpty()) {
-        triggerCallback(
-          TapPaySdkCommonResult(
-            false,
-            "Missing required parameters \"cardTypes\" for \"initGooglePay\" method."
-          )
-        )
-        return
+    }
+    val methods = authMethods.orEmpty().mapNotNull {
+      when (it) {
+        "cryptogram3DS" -> TPDCard.AuthMethod.Cryptogram3DS
+        "panOnly" -> TPDCard.AuthMethod.PanOnly
+        else -> null
       }
+    }
+    if (merchantName.isNullOrBlank() || networks.isEmpty() || methods.isEmpty()) {
+      return request.finish(failure("Google Pay needs a merchant name, card networks and auth methods."))
+    }
 
-      val supportAuthMethods = convertAuthMethods(authMethods)
-      if (supportAuthMethods.isEmpty()) {
-        triggerCallback(
-          TapPaySdkCommonResult(
-            false,
-            "Missing required parameters \"authMethods\" for \"initGooglePay\" method."
-          )
-        )
-        return
+    try {
+      val merchant = TPDMerchant().apply {
+        this.merchantName = merchantName.trim()
+        supportedNetworks = networks.toTypedArray()
+        supportedAuthMethods = methods.toTypedArray()
       }
-
-      val storeName = merchantName
-      val isNeedEmail = isEmailRequired ?: false
-      val isNeedPhone = isPhoneNumberRequired ?: false
-      val isNeedBillingAddress = isBillingAddressRequired ?: false
-
-      val tpdMerchant = TPDMerchant().apply {
-        this.supportedNetworks = supportCardTypes
-        this.merchantName = storeName
-        this.supportedAuthMethods = supportAuthMethods
+      val consumer = TPDConsumer().apply {
+        isPhoneNumberRequired = phoneRequired
+        isShippingAddressRequired = shippingRequired
+        isEmailRequired = emailRequired
       }
-
-      val tpdConsumer = TPDConsumer().apply {
-        this.isPhoneNumberRequired = isNeedPhone
-        this.isShippingAddressRequired = isNeedBillingAddress
-        this.isEmailRequired = isNeedEmail
-      }
-
-      tpdGooglePay = TPDGooglePay(activity, tpdMerchant, tpdConsumer)
-      tpdGooglePay.isGooglePayAvailable { isReady, message ->
-        if (isReady) {
-          Log.d("GooglePayHandler", "Google Pay is available")
-          triggerCallback(TapPaySdkCommonResult(true, "Google Pay is available"))
-        } else {
-          Log.d("GooglePayHandler", "Google Pay is unavailable: $message")
-          triggerCallback(TapPaySdkCommonResult(false, "Google Pay is unavailable: $message"))
+      val client = TPDGooglePay(host, merchant, consumer)
+      client.isGooglePayAvailable { ready, _ ->
+        main.post {
+          if (requests.pending !== request) return@post
+          if (ready) {
+            wallet = client
+            request.finish(mapOf("success" to true, "message" to "Google Pay is available"))
+          } else {
+            request.finish(failure("Google Pay is unavailable."))
+          }
         }
       }
+    } catch (_: Exception) {
+      request.finish(failure("Could not initialize Google Pay."))
     }
   }
 
-  fun requestPayment(
-    price: Double,
-    currencyCode: String,
-    googlePayPaymentCallback: GooglePayPaymentCallback
-  ) {
-    this.googlePayPaymentCallback = googlePayPaymentCallback
-
-    tpdGooglePay.requestPayment(
-      TransactionInfo.newBuilder()
+  fun requestPayment(price: Double?, currencyCode: String?, reply: WalletReply) {
+    val currency = currencyCode?.trim()?.uppercase(Locale.ROOT).orEmpty()
+    if (price == null || !price.isFinite() || price <= 0 || !currency.matches(Regex("[A-Z]{3}"))) {
+      return reply(failure("Google Pay requires a positive price and a three-letter currency code."))
+    }
+    val client = wallet ?: return reply(failure("Google Pay is not available."))
+    val request = requests.begin(reply, payment = true) ?: return
+    try {
+      val transaction = TransactionInfo.newBuilder()
         .setTotalPriceStatus(WalletConstants.TOTAL_PRICE_STATUS_FINAL)
-        .setTotalPrice(price.toString())
-        .setCurrencyCode(currencyCode)
-        .build(),
-      LOAD_GOOGLE_PAY_DATA_REQUEST_CODE
-    )
-  }
-
-  private fun checkGooglePayPermission(): Boolean {
-    if (hasPermission) {
-      return true
-    }
-
-    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-      requestGooglePayPermission()
-      false
-    } else {
-      true
+        .setTotalPrice(BigDecimal.valueOf(price).stripTrailingZeros().toPlainString())
+        .setCurrencyCode(currency)
+        .build()
+      client.requestPayment(transaction, checkNotNull(request.code))
+    } catch (_: Exception) {
+      request.finish(failure("Could not open Google Pay."))
     }
   }
 
-  private fun requestGooglePayPermission() {
-    if (ContextCompat.checkSelfPermission(
-        context,
-        Manifest.permission.READ_PHONE_STATE
-      ) == PackageManager.PERMISSION_GRANTED
-    ) {
-      hasPermission = true
-
-      initGooglePay(
-        merchantName,
-        cardTypes,
-        authMethods,
-        isPhoneNumberRequired,
-        isBillingAddressRequired,
-        isEmailRequired,
-        googlePayCheckCallback
-      )
-    } else {
-      ActivityCompat.requestPermissions(
-        activity,
-        arrayOf(Manifest.permission.READ_PHONE_STATE),
-        REQUEST_READ_PHONE_STATE
-      )
-    }
-  }
-
-  override fun onRequestPermissionsResult(
-    requestCode: Int,
-    permissions: Array<out String>,
-    grantResults: IntArray
-  ): Boolean {
-    if (requestCode == REQUEST_READ_PHONE_STATE) {
-      if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-        hasPermission = true
-
-        initGooglePay(
-          merchantName,
-          cardTypes,
-          authMethods,
-          isPhoneNumberRequired,
-          isBillingAddressRequired,
-          isEmailRequired,
-          googlePayCheckCallback
-        )
-      } else {
-        Log.w("GooglePayHandler", "READ_PHONE_STATE PERMISSION DENIED")
-        googlePayCheckCallback?.onGooglePayCheck(TapPaySdkCommonResult(false, "PERMISSION DENIED"))
-      }
-      return true
-    }
-    return false
-  }
-
-  private fun triggerCallback(result: TapPaySdkCommonResult) {
-    this.isGooglePayAvailable = result.success
-    googlePayCheckCallback?.onGooglePayCheck(result)
-  }
-
-  private fun convertCardTypes(cardTypes: List<String>?): Array<TPDCard.CardType> {
-    return cardTypes?.mapNotNull { mapCardType(it) }?.toTypedArray() ?: emptyArray()
-  }
-
-  private fun mapCardType(cardTypeString: String): TPDCard.CardType? {
-    return when (cardTypeString) {
-      "visa" -> TPDCard.CardType.Visa
-      "masterCard" -> TPDCard.CardType.MasterCard
-      "amex" -> TPDCard.CardType.AmericanExpress
-      "jcb" -> TPDCard.CardType.JCB
-      "unionPay" -> TPDCard.CardType.UnionPay
-      else -> null
-    }
-  }
-
-  private fun convertAuthMethods(authMethods: List<String>?): Array<TPDCard.AuthMethod> {
-    return authMethods?.mapNotNull { mapAuthMethod(it) }?.toTypedArray() ?: emptyArray()
-  }
-
-  private fun mapAuthMethod(authMethodString: String): TPDCard.AuthMethod? {
-    return when (authMethodString) {
-      "cryptogram3DS" -> TPDCard.AuthMethod.Cryptogram3DS
-      "panOnly" -> TPDCard.AuthMethod.PanOnly
-      else -> null
-    }
-  }
-
-  private fun requestGooglePayPayment(paymentData: PaymentData) {
-    val successCallback =
-      TPDGooglePayGetPrimeSuccessCallback { prime, _, _ ->
-        Log.d("GooglePayHandler", "prime: $prime")
-        googlePayPaymentCallback?.onGooglePayResult(
-          GooglePayPaymentResult(
-            true,
-            null,
-            prime,
-          )
-        )
-      }
-
-    val failureCallback =
-      TPDGetPrimeFailureCallback { status, reportMsg ->
-        Log.d("GooglePayHandler", "status: $status, reportMsg: $reportMsg")
-        googlePayPaymentCallback?.onGooglePayResult(
-          GooglePayPaymentResult(
-            false,
-            "($status) $reportMsg",
-            null
-          )
-        )
-      }
-
-    tpdGooglePay.getPrime(
-      paymentData, successCallback, failureCallback
-    )
-  }
-
-  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean =
-    when (requestCode) {
-      LOAD_GOOGLE_PAY_DATA_REQUEST_CODE -> {
-        when (resultCode) {
-
-          // The request ran successfully. Process the result.
-          Activity.RESULT_OK -> {
-            if (data == null) {
-              googlePayPaymentCallback?.onGooglePayResult(
-                GooglePayPaymentResult(
-                  false,
-                  "PaymentData is null",
-                  null,
-                )
-              )
-            } else {
-              val paymentData: PaymentData? = PaymentData.getFromIntent(data)
-              if (paymentData == null) {
-                googlePayPaymentCallback?.onGooglePayResult(
-                  GooglePayPaymentResult(
-                    false,
-                    "PaymentData is null",
-                    null,
-                  )
-                )
-              } else {
-                requestGooglePayPayment(paymentData)
-              }
-            }
-            true
-          }
-
-          Activity.RESULT_CANCELED -> {
-            googlePayPaymentCallback?.onGooglePayResult(
-              GooglePayPaymentResult(
-                false,
-                "User canceled",
-                null,
-              )
-            )
-            true
-          }
-
-          AutoResolveHelper.RESULT_ERROR -> {
-            val status: Status? = AutoResolveHelper.getStatusFromIntent(data)
-            googlePayPaymentCallback?.onGooglePayResult(
-              GooglePayPaymentResult(
-                false,
-                "(${status?.statusCode}) ${status?.statusMessage}",
-                null,
-              )
-            )
-            true
-          }
-
-          else -> false
+  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+    val request = requests.consumeSheet(requestCode) ?: return false
+    try {
+      when (resultCode) {
+        Activity.RESULT_CANCELED -> request.finish(failure("User canceled"))
+        AutoResolveHelper.RESULT_ERROR -> {
+          val status = data?.let { AutoResolveHelper.getStatusFromIntent(it) }?.statusCode
+          request.finish(failure("Google Pay returned an error.", status))
         }
+        Activity.RESULT_OK -> {
+          val payment = data?.let { PaymentData.getFromIntent(it) }
+          val client = wallet
+          if (payment == null || client == null) {
+            request.finish(failure("Google Pay did not return payment data."))
+          } else {
+            client.getPrime(payment, { prime, _, _ ->
+              main.post {
+                if (prime.isNullOrBlank()) {
+                  request.finish(failure("TapPay did not return a prime."))
+                } else {
+                  request.finish(mapOf("success" to true, "prime" to prime))
+                }
+              }
+            }, { status, _ ->
+              main.post { request.finish(failure("Could not get a Google Pay prime.", status)) }
+            })
+          }
+        }
+        else -> request.finish(failure("Unexpected Google Pay result."))
       }
-
-      else -> false
+    } catch (_: Exception) {
+      request.finish(failure("Could not process the Google Pay result."))
     }
+    return true
+  }
+}
+
+/** Couples a Flutter reply to one availability check or one payment sheet and its prime. */
+internal class WalletRequests(
+  private val schedule: (Runnable, Long) -> Unit = { task, delay -> main.postDelayed(task, delay) },
+  private val cancel: (Runnable) -> Unit = { task -> main.removeCallbacks(task) }
+) {
+  private var nextCode = 0x5400
+  var pending: Request? = null
+    private set
+
+  inner class Request(private val reply: WalletReply, var code: Int? = null) {
+    val timeout = Runnable { finish(failure("Google Pay timed out.")) }
+
+    fun finish(result: Map<String, Any?>) {
+      if (pending !== this) return
+      pending = null
+      cancel(timeout)
+      reply(result)
+    }
+  }
+
+  fun begin(reply: WalletReply, payment: Boolean = false): Request? {
+    if (pending != null) {
+      reply(failure("A Google Pay operation is already in progress."))
+      return null
+    }
+    // A stale sheet from a detached activity must never authorize a new order.
+    val code = if (payment) nextCode else null
+    if (payment) nextCode = if (nextCode == 0x7fff) 0x5400 else nextCode + 1
+    val request = Request(reply, code)
+    pending = request
+    schedule(request.timeout, if (payment) 300_000L else 30_000L)
+    return request
+  }
+
+  fun consumeSheet(code: Int): Request? {
+    val request = pending ?: return null
+    if (request.code != code) return null
+    request.code = null
+    return request
+  }
 }

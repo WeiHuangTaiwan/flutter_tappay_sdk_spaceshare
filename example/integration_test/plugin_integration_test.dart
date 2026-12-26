@@ -6,7 +6,7 @@ import 'package:integration_test/integration_test.dart';
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('example starts with placeholder credential notice',
+  testWidgets('example starts with a sandbox configuration notice',
       (WidgetTester tester) async {
     await tester.pumpWidget(const MyApp());
 
@@ -15,7 +15,7 @@ void main() {
         (Widget widget) =>
             widget is Text &&
             widget.data != null &&
-            widget.data!.contains('TapPay credentials are placeholders'),
+            widget.data!.contains('Supply sandbox settings'),
       ),
       findsOneWidget,
     );

@@ -6,6 +6,7 @@ import 'models/tappay_init_result.dart';
 import 'models/tappay_prime.dart';
 import 'models/tappay_sdk_common_result.dart';
 import 'src/flutter_tappay_sdk_spaceshare_web_impl.dart';
+import 'src/web_fields_types.dart';
 import 'tappay/auth_methods.dart';
 import 'tappay/card_type.dart';
 import 'tappay/cart_item.dart';
@@ -65,24 +66,20 @@ class FlutterTapPaySdkWeb extends FlutterTapPaySdkPlatform {
     bool isSandbox = false,
     Map<String, dynamic>? cardholder,
   }) async {
+    if ([cardNumber, dueMonth, dueYear, cvv].any((value) => value.isNotEmpty)) {
+      return TapPayPrime(
+        success: false,
+        message: 'Use TapPay hosted fields for card entry on Web.',
+      );
+    }
     try {
-      final hasRawCardInfo = cardNumber.trim().isNotEmpty &&
-          dueMonth.trim().isNotEmpty &&
-          dueYear.trim().isNotEmpty &&
-          cvv.trim().isNotEmpty;
-
-      final result = hasRawCardInfo
-          ? await _impl.getPrimeByCardInfo(
-              cardNumber: cardNumber.trim(),
-              dueMonth: dueMonth.trim(),
-              dueYear: dueYear.trim(),
-              cvv: cvv.trim(),
-            )
-          : await _impl.getPrime();
-
-      return _tapPayPrimeFromWebResult(result);
-    } catch (e) {
-      return TapPayPrime(success: false, message: e.toString());
+      return TapPayPrime(success: true, status: 0, prime: await getPrime());
+    } on TapPayWebPrimeException catch (failure) {
+      return TapPayPrime(
+          success: false, status: failure.status, message: failure.message);
+    } catch (_) {
+      return TapPayPrime(
+          success: false, message: 'TapPay Fields are not ready.');
     }
   }
 
@@ -165,15 +162,7 @@ class FlutterTapPaySdkWeb extends FlutterTapPaySdkPlatform {
   Future<String> getDeviceId() => _impl.getDeviceId();
 
   @override
-  Future<String> getPrime() async {
-    final result = await _impl.getPrime();
-    final prime = _extractPrime(result);
-    if (prime == null || prime.isEmpty) {
-      final message = result['msg'] ?? result['message'] ?? 'unknown error';
-      throw StateError('TapPay web getPrime failed: $message');
-    }
-    return prime;
-  }
+  Future<String> getPrime() async => (await _impl.getPrime()).prime;
 
   @override
   Future<CardholderPrimeResult?> getCardholderInfoPrime() async {
@@ -193,17 +182,6 @@ class FlutterTapPaySdkWeb extends FlutterTapPaySdkPlatform {
     }
   }
 
-  TapPayPrime _tapPayPrimeFromWebResult(Map<String, dynamic> result) {
-    final status = _toInt(result['status']);
-    final prime = _extractPrime(result);
-    return TapPayPrime(
-      success: status == 0 && prime != null && prime.isNotEmpty,
-      status: status,
-      message: (result['msg'] ?? result['message'])?.toString(),
-      prime: prime,
-    );
-  }
-
   Map<String, dynamic> _normaliseCardholderResult(Map<String, dynamic> result) {
     final status = _toInt(result['status']);
     return {
@@ -213,23 +191,6 @@ class FlutterTapPaySdkWeb extends FlutterTapPaySdkPlatform {
       'message': result['msg'] ?? result['message'],
       'prime': result['prime'],
     };
-  }
-
-  String? _extractPrime(Map<String, dynamic> result) {
-    final topLevelPrime = result['prime'];
-    if (topLevelPrime != null) {
-      return topLevelPrime.toString();
-    }
-
-    final card = result['card'];
-    if (card is Map) {
-      final cardPrime = card['prime'];
-      if (cardPrime != null) {
-        return cardPrime.toString();
-      }
-    }
-
-    return null;
   }
 
   int? _toInt(Object? value) {

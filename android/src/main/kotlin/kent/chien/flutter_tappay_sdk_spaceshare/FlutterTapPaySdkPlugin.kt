@@ -1,6 +1,5 @@
 package kent.chien.flutter_tappay_sdk_spaceshare
 
-import android.app.Activity
 import android.content.Context
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
@@ -21,67 +20,38 @@ class FlutterTapPaySdkPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
 
   private lateinit var context: Context
 
-  // Make activity nullable — safer for detach/reattach cycles
-  private var activity: Activity? = null
-
-  private lateinit var googlePayHandler: GooglePayHandler
-
-  // Keep a reference to ActivityPluginBinding so we can remove listeners on detach
+  private val googlePayHandler = GooglePayHandler()
+  private var tapPayReady = false
   private var activityPluginBinding: ActivityPluginBinding? = null
 
   override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
     channel = MethodChannel(flutterPluginBinding.binaryMessenger, "flutter_tappay_sdk_spaceshare")
     channel.setMethodCallHandler(this)
     context = flutterPluginBinding.applicationContext
-    googlePayHandler = GooglePayHandler(context)
   }
 
   override fun onAttachedToActivity(binding: ActivityPluginBinding) {
-    activity = binding.activity
     activityPluginBinding = binding
-    // googlePayHandler expects a non-null Activity; only set when available
-    activity?.let {
-      googlePayHandler.setActivity(it)
-    }
+    googlePayHandler.attach(binding.activity)
     binding.addActivityResultListener(googlePayHandler)
-    // If googlePayHandler needs permission callbacks, you can also add:
-    // binding.addRequestPermissionsResultListener(googlePayHandler)
   }
 
-  override fun onDetachedFromActivityForConfigChanges() {
-    // remove previously registered listeners and clear activity/binding references
-    try {
-      activityPluginBinding?.removeActivityResultListener(googlePayHandler)
-      // If you registered request permissions listener, remove it similarly:
-      // activityPluginBinding?.removeRequestPermissionsResultListener(googlePayHandler)
-    } catch (e: Exception) {
-      // ignore if removal isn't supported in some older embedding versions
-    }
-    activity = null
-    activityPluginBinding = null
-  }
+  override fun onDetachedFromActivityForConfigChanges() = onDetachedFromActivity()
 
-  override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
-    activity = binding.activity
-    activityPluginBinding = binding
-    activity?.let {
-      googlePayHandler.setActivity(it)
-    }
-    binding.addActivityResultListener(googlePayHandler)
-    // binding.addRequestPermissionsResultListener(googlePayHandler)
-  }
+  override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) =
+    onAttachedToActivity(binding)
 
   override fun onDetachedFromActivity() {
-    try {
-      activityPluginBinding?.removeActivityResultListener(googlePayHandler)
-      // activityPluginBinding?.removeRequestPermissionsResultListener(googlePayHandler)
-    } catch (e: Exception) {
-    }
-    activity = null
+    activityPluginBinding?.removeActivityResultListener(googlePayHandler)
     activityPluginBinding = null
+    googlePayHandler.detach()
   }
 
   override fun onMethodCall(call: MethodCall, result: Result) {
+    if (!tapPayReady && (call.method == "initGooglePay" || call.method == "requestGooglePay")) {
+      result.success(TapPaySdkCommonResult(false, "Call initTapPay before Google Pay.").toHashMap())
+      return
+    }
     when (call.method) {
 
       // Get TapPay SDK version
@@ -89,8 +59,8 @@ class FlutterTapPaySdkPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
 
       // Initialize TapPay SDK
       "initPayment" -> {
-        val appId = call.argument<Int?>("appId")
-        val appKey = call.argument<String?>("appKey")
+        val appId = call.argument<Any>("appId") as? Int
+        val appKey = call.argument<Any>("appKey") as? String
         val isSandbox = call.argument<Boolean?>("isSandbox")
 
         initTapPay(appId, appKey, isSandbox) {
@@ -137,42 +107,30 @@ class FlutterTapPaySdkPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         result.success(response)
       }
 
-      "initGooglePay" -> {
-        val merchantName: String? = call.argument<String?>("merchantName")
-        val cardTypes: List<String>? = call.argument<List<String>?>("cardTypes")
-        val authMethods: List<String>? = call.argument<List<String>?>("authMethods")
-        val isPhoneNumberRequired: Boolean? = call.argument<Boolean?>("isPhoneNumberRequired")
-        val isBillingAddressRequired: Boolean? =
-          call.argument<Boolean?>("isBillingAddressRequired")
-        val isEmailRequired: Boolean? = call.argument<Boolean?>("isEmailRequired")
+      "initGooglePay" -> googlePayHandler.initialize(
+        merchantName = call.argument("merchantName"),
+        cardTypes = call.argument("cardTypes"),
+        authMethods = call.argument("authMethods"),
+        phoneRequired = call.argument<Boolean>("isPhoneNumberRequired") == true,
+        // TapPay 3.9.1 only exposes a shipping address flag. Keep the legacy wire name.
+        shippingRequired = call.argument<Boolean>("isBillingAddressRequired") == true,
+        emailRequired = call.argument<Boolean>("isEmailRequired") == true,
+        reply = result::success
+      )
 
-        initGooglePay(
-          merchantName,
-          cardTypes,
-          authMethods,
-          isPhoneNumberRequired,
-          isBillingAddressRequired,
-          isEmailRequired,
-          onResult = {
-            result.success(it)
-          }
-        )
-      }
-
-      "requestGooglePay" -> {
-        val price: Double? = call.argument<Double?>("price")
-        val currencyCode: String? = call.argument<String?>("currencyCode")
-
-        requestGooglePay(price, currencyCode, onResult = {
-          result.success(it)
-        })
-      }
+      "requestGooglePay" -> googlePayHandler.requestPayment(
+        price = call.argument<Number>("price")?.toDouble(),
+        currencyCode = call.argument("currencyCode"),
+        reply = result::success
+      )
 
       else -> result.notImplemented()
     }
   }
 
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+    tapPayReady = false
+    onDetachedFromActivity()
     channel.setMethodCallHandler(null)
   }
 
@@ -183,28 +141,23 @@ class FlutterTapPaySdkPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     appId: Int?, appKey: String?, isSandbox: Boolean?,
     onResult: (HashMap<String, Any?>) -> (Unit)
   ) {
-    if (appId == null || appKey == null) {
-      val error = TapPaySdkCommonResult(
-        false,
-        "\"appId\" and \"appKey\" are required."
-      ).toHashMap()
-      onResult(error)
+    // A client created for a previous merchant or environment cannot be reused.
+    tapPayReady = false
+    googlePayHandler.reset("TapPay setup changed. Initialize Google Pay again.")
+    if (appId == null || appId <= 0 || appKey.isNullOrBlank()) {
+      onResult(TapPaySdkCommonResult(false, "A positive appId and nonblank appKey are required.").toHashMap())
       return
     }
 
-    val serverType: TPDServerType = if (isSandbox == true) {
-      TPDServerType.Sandbox
-    } else {
-      TPDServerType.Production
+    val serverType = if (isSandbox == true) TPDServerType.Sandbox else TPDServerType.Production
+    try {
+      TPDSetup.initInstance(context, appId, appKey, serverType)
+      tapPayReady = true
+    } catch (_: Exception) {
+      onResult(TapPaySdkCommonResult(false, "TapPay initialization failed.").toHashMap())
+      return
     }
-
-    TPDSetup.initInstance(context, appId, appKey, serverType)
-    val result = TapPaySdkCommonResult(
-      true,
-      ""
-    ).toHashMap()
-
-    onResult(result)
+    onResult(TapPaySdkCommonResult(true, "").toHashMap())
   }
 
   /**
@@ -329,70 +282,5 @@ class FlutterTapPaySdkPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     tpdCard.createToken("UNKNOWN")
-  }
-
-  private fun initGooglePay(
-    merchantName: String? = null,
-    cardTypes: List<String>? = null,
-    authMethods: List<String>? = null,
-    isPhoneNumberRequired: Boolean? = null,
-    isBillingAddressRequired: Boolean? = null,
-    isEmailRequired: Boolean? = null,
-    onResult: (HashMap<String, Any?>) -> (Unit)
-  ) {
-    val callback = object : GooglePayHandler.Companion.GooglePayCheckCallback {
-      override fun onGooglePayCheck(result: TapPaySdkCommonResult) {
-        onResult(
-          result.toHashMap()
-        )
-      }
-    }
-
-    googlePayHandler.initGooglePay(
-      merchantName,
-      cardTypes,
-      authMethods,
-      isPhoneNumberRequired,
-      isBillingAddressRequired,
-      isEmailRequired,
-      callback
-    )
-  }
-
-  private fun requestGooglePay(
-    price: Double?,
-    currencyCode: String?,
-    onResult: (HashMap<String, Any?>) -> (Unit)
-  ) {
-    if (price == null || currencyCode.isNullOrEmpty()) {
-      onResult(
-        TapPaySdkCommonResult(
-          false,
-          "Missing required parameters \"priceTotal\" or \"currencyCode\" for \"requestGooglePay\" method."
-        ).toHashMap()
-      )
-      return
-    }
-
-    if (googlePayHandler.isAvailable()) {
-
-      val callback = object : GooglePayHandler.Companion.GooglePayPaymentCallback {
-        override fun onGooglePayResult(result: GooglePayHandler.Companion.GooglePayPaymentResult) {
-          onResult(
-            result.toHashMap()
-          )
-        }
-      }
-
-      googlePayHandler.requestPayment(price, currencyCode, callback)
-    } else {
-      onResult(
-        TapPaySdkCommonResult(
-          false,
-          "Google Pay is not available."
-        ).toHashMap()
-      )
-    }
-
   }
 }

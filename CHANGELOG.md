@@ -1,3 +1,18 @@
+## 0.4.0
+
+- Add three unstyled TapPay Web fields, a shared controller, per-field
+  validation and a single prime result with optional last four digits and device ID.
+- Load TPDirect v5.27.0 automatically and reuse a host-managed Web SDK.
+- Breaking change for Web callers — use hosted fields for all card entry.
+  Raw card arguments are rejected. Native direct card tokenization is preserved.
+- Connect the iOS Apple Pay channel, including reporting the server's decision.
+- Handle Google Pay cancellation, concurrent requests and activity changes.
+  Use `isShippingAddressRequired` for the Android address option.
+- Package one Android AAR and remove the plugin's phone-state permission.
+- Require Dart 3.4 and Flutter 3.22. Android builds use Java 17, compileSdk 36
+  and minSdk 23. Review the host setup in the README before upgrading.
+- Use build-time sandbox settings in the example and omit primes from diagnostics.
+
 ## 0.3.1
 
 - chore: Rename package and README for flutter_tappay_sdk_spaceshare.

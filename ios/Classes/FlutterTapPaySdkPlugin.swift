@@ -4,6 +4,9 @@ import UIKit
 import TPDirect
 
 public class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
+  private let applePay = ApplePayHandler()
+  private var didInitializeTapPay = false
+
   public static func register(with registrar: FlutterPluginRegistrar) {
     let channel = FlutterMethodChannel(name: "flutter_tappay_sdk_spaceshare", binaryMessenger: registrar.messenger())
     let instance = FlutterTapPaySdkPlugin()
@@ -15,8 +18,6 @@ public class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
 
     switch call.method {
     case "sdkVersion":
-      // NOTE: If your TPDirect SDK provides a different API for fetching the SDK version,
-      // replace this call with that API. Some TPDirect versions do not expose getVersion().
       result(TPDSetup.version())
 
     case "initPayment":
@@ -48,9 +49,6 @@ public class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
       }
 
     case "getCardholderInfoPrime":
-      // Native iOS: we currently expect card info to generate prime.
-      // If you require iOS to support a different flow (e.g., a specific SDK call to return cardholder prime),
-      // implement it here. For now we return an informative response, instructing to use getPrimeByCardInfo.
       let response: [String: Any?] = [
         "success": false,
         "status": nil,
@@ -75,6 +73,21 @@ public class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
       ]
       result(res)
 
+    case "initApplePay":
+      result(applePay.configure(args ?? [:]).toDictionary())
+
+    case "requestApplePay":
+      guard didInitializeTapPay else {
+        result(ApplePayPaymentResult(success: false, status: nil, message: "Call initTapPay first.", prime: nil).toDictionary())
+        return
+      }
+      applePay.request(args ?? [:]) { response in
+        result(response.toDictionary())
+      }
+
+    case "applePayResult":
+      result(applePay.report(args?["result"] as? Bool).toDictionary())
+
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -82,19 +95,16 @@ public class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
 
   // MARK: - Init TapPay
   private func initTapPay(appId: Int?, appKey: String?, isSandbox: Bool, onResult: @escaping ([String:Any?]) -> Void) {
-    guard let appId = appId, let appKey = appKey else {
-      onResult(["success": false, "message": "\"appId\" and \"appKey\" are required."])
+    guard let appId = appId, appId > 0, let nativeId = Int32(exactly: appId),
+          let appKey = appKey, !appKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      didInitializeTapPay = false
+      onResult(["success": false, "message": "A positive 32-bit appId and a nonblank appKey are required."])
       return
     }
 
-    // NOTE:
-    // The TPDirect SDK has had breaking changes across versions. The code below uses
-    // the commonly-seen initialization API (initInstance with server type enum).
-    // If your TPDirect version uses a different initializer or enum naming, replace
-    // the call below with the correct API (or pin the TPDirect pod to a compatible version).
     let serverType: TPDServerType = isSandbox ? .sandBox : .production
-    // TPDSetup init
-    TPDSetup.setWithAppId(Int32(appId), withAppKey: appKey, with: serverType)
+    TPDSetup.setWithAppId(nativeId, withAppKey: appKey, with: serverType)
+    didInitializeTapPay = true
 
     onResult(["success": true, "message": nil])
   }
@@ -104,8 +114,6 @@ public class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
     guard let cardNumber = cardNumber, let mm = expiryMonth, let yy = expiryYear, let cvv = cvv else {
       return false
     }
-    // TPDCard.validate returns TPDCardValidationResult on iOS
-    // Use the parameter label that recent TPDirect SDKs expect.
     let validation = TPDCard.validate(withCardNumber: cardNumber, withDueMonth: mm, withDueYear: yy, withCCV: cvv)
     return (validation?.isCardNumberValid ?? false) && (validation?.isExpiryDateValid ?? false) && (validation?.isCCVValid ?? false)
   }
@@ -118,28 +126,13 @@ public class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
       return
     }
 
-    // If the SDK provides a direct API to set cardholder info, you should call it here
-    // before requesting the prime. Example (pseudocode):
-    //
-    // if let ch = cardholder {
-    //   TPDCard.setCardholder(phone: ch["phone_number"] as? String,
-    //                         email: ch["email"] as? String,
-    //                         nameEn: ch["name_en"] as? String,
-    //                         countryCode: ch["phone_number_country_code"] as? String)
-    // }
-
-    // This is the direct card-info flow, not the TPDForm flow. TapPay's getPrime()
-    // requires a TPDCard created with TPDCard.setup(tpdForm) and rejects this
-    // setWithCardNumber path with status 88011. The direct flow must finish with
-    // createToken(withGeoLocation:) instead.
+    // TapPay requires createToken for setWithCardNumber. Calling getPrime here returns 88011.
     TPDCard.setWithCardNumber(cardNumber, withDueMonth: expiryMonth, withDueYear: expiryYear, withCCV: cvv)
       .onSuccessCallback({ (prime: String?, cardInfo: TPDCardInfo?, someString: String?, extraInfo: [AnyHashable: Any]?) in
         var result = CreateCardTokenByCardInfoResult(success: true, status: nil, message: nil, prime: prime).toDictionary()
         if let ch = cardholder {
           // echo provided cardholder back to Dart so server can use it
           result["cardholder"] = ch
-        } else {
-          // if cardInfo contains cardholder data, you may extract it here; left as TODO
         }
         onResult(result)
       })

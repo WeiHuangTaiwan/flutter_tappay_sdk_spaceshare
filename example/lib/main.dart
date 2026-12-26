@@ -1,17 +1,14 @@
 import 'dart:async';
-import 'dart:developer';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_tappay_sdk_spaceshare/flutter_tappay_sdk_spaceshare.dart';
 
 import 'constants.dart';
 
-void main() {
-  runApp(const MyApp());
-}
+void main() => runApp(const MyApp());
 
+/// This example only checks sandbox tokenization. It has no payment backend.
 class MyApp extends StatefulWidget {
   const MyApp({super.key});
 
@@ -20,163 +17,191 @@ class MyApp extends StatefulWidget {
 }
 
 class _MyAppState extends State<MyApp> {
-  final _tapPaySdk = FlutterTapPaySdk();
-
-  String _tapPaySdkVersion = 'Unknown';
-  bool _isTapPayReady = false;
-  String _statusMessage = _hasTapPayCredentials
-      ? 'TapPay is not initialized yet.'
-      : 'TapPay credentials are placeholders. Update constants.dart before running payment calls.';
-
-  static bool get _hasTapPayCredentials {
-    return kTapPayAppId > 0 &&
-        kTapPayAppKey.trim().isNotEmpty &&
-        kTapPayAppKey != kPlaceholderTapPayAppKey;
-  }
-
-  bool get _isAndroid =>
-      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  final _sdk = FlutterTapPaySdk();
+  TapPayWebFieldsController? _fields;
+  bool _ready = false;
+  bool _busy = false;
+  String _status = 'Supply sandbox settings to enable payment methods.';
 
   @override
   void initState() {
     super.initState();
-    if (_hasTapPayCredentials) {
-      unawaited(_initTapPay());
+    if (appId <= 0 || appKey.isEmpty) return;
+    if (kIsWeb) {
+      _status = 'Enter a sandbox card.';
+      _fields = TapPayWebFieldsController(
+        appId: appId,
+        appKey: appKey,
+        isSandbox: true,
+        onValidityChanged: (valid) {
+          if (mounted) setState(() => _ready = valid);
+        },
+        onLoadError: (message) {
+          if (mounted) setState(() => _status = message);
+        },
+      );
+    } else {
+      unawaited(_initialize());
     }
   }
 
-  Future<void> _initTapPay() async {
-    if (kIsWeb) {
-      if (!mounted) return;
-      setState(() {
-        _statusMessage =
-            'Web is not configured in this example. Add TapPay JS host setup before using web APIs.';
-      });
-      return;
-    }
-
-    String tapPaySdkVersion = 'Unknown';
-    bool isTapPayReady = false;
-    String statusMessage = 'TapPay initialization failed.';
-
+  Future<void> _initialize() async {
+    var ready = false;
     try {
-      final initResult = await _tapPaySdk.initTapPay(
-        appId: kTapPayAppId,
-        appKey: kTapPayAppKey,
+      final result = await _sdk.initTapPay(
+        appId: appId,
+        appKey: appKey,
         isSandbox: true,
       );
-      log(initResult?.toJson() ?? 'no initResult');
-      isTapPayReady = initResult?.success == true;
-      statusMessage = initResult?.message?.isNotEmpty == true
-          ? initResult!.message!
-          : isTapPayReady
-              ? 'TapPay initialized in sandbox mode.'
-              : 'TapPay initialization returned an unsuccessful result.';
-
-      if (isTapPayReady) {
-        tapPaySdkVersion =
-            await _tapPaySdk.tapPaySdkVersion ?? 'Unknown TapPay SDK version';
-      }
-    } on PlatformException catch (error, stackTrace) {
-      statusMessage = 'TapPay initialization threw a platform exception.';
-      log(statusMessage, error: error, stackTrace: stackTrace);
+      ready = result?.success == true;
+    } catch (_) {
+      // Never log the provider response or configuration.
     }
-
     if (!mounted) return;
-
     setState(() {
-      _tapPaySdkVersion = tapPaySdkVersion;
-      _isTapPayReady = isTapPayReady;
-      _statusMessage = statusMessage;
+      _ready = ready;
+      _status = ready ? 'Sandbox ready.' : 'Sandbox setup failed.';
     });
   }
 
-  Future<void> _getCardPrime() async {
-    try {
-      final prime = await _tapPaySdk.getCardPrime(
-        cardNumber: kDefaultTestingCardNumber,
-        dueMonth: kDefaultTestingDueMonth,
-        dueYear: kDefaultTestingDueYear,
-        cvv: kDefaultTestingCvv,
-        isSandbox: true,
-      );
-      log('prime: ${prime?.toJson()}');
-    } on PlatformException catch (error, stackTrace) {
-      log('getCardPrime failed', error: error, stackTrace: stackTrace);
-    }
+  Future<bool> _nativeCard() async {
+    // Public TapPay test fixture. Never put a real card in source code.
+    final result = await _sdk.getCardPrime(
+      cardNumber: '4242424242424242',
+      dueMonth: '12',
+      dueYear: ((DateTime.now().year + 2) % 100).toString().padLeft(2, '0'),
+      cvv: '123',
+      isSandbox: true,
+    );
+    return result?.success == true && result?.prime?.isNotEmpty == true;
   }
 
-  Future<void> _requestGooglePay() async {
-    try {
-      final isGooglePayReady = await _tapPaySdk.initGooglePay(
-        merchantName: 'Flutter Cafe',
-      );
-      log('isGooglePayReady: ${isGooglePayReady?.toJson()}');
-
-      if (isGooglePayReady?.success == true) {
-        final payResult = await _tapPaySdk.requestGooglePay(price: 2);
-        log('payResult: ${payResult?.toJson()}');
-      }
-    } on PlatformException catch (error, stackTrace) {
-      log('Google Pay failed', error: error, stackTrace: stackTrace);
+  Future<bool> _wallet() async {
+    final price = walletAmount.toDouble();
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      final ready = await _sdk.initGooglePay(merchantName: merchantName);
+      if (ready?.success != true) return false;
+      final result = await _sdk.requestGooglePay(price: price);
+      return result?.success == true && result?.prime?.isNotEmpty == true;
     }
+    final ready = await _sdk.initApplePay(
+      merchantId: appleMerchantId,
+      merchantName: merchantName,
+    );
+    if (ready?.success != true) return false;
+    final result = await _sdk.requestApplePay(
+      cartItems: [CartItem(name: 'Sandbox item', price: price)],
+    );
+    if (result?.success != true || result?.prime?.isNotEmpty != true) {
+      return false;
+    }
+    // No charge was made. A real integration reports its server's decision.
+    await _sdk.applePayResult(result: false);
+    return true;
+  }
+
+  Future<void> _run(Future<bool> Function() tokenize) async {
+    if (_busy || !_ready) return;
+    setState(() => _busy = true);
+    var success = false;
+    try {
+      success = await tokenize();
+    } catch (_) {
+      // Show a generic message without exposing tokens or payment details.
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _status = success
+          ? 'Prime generated and discarded. No payment was made.'
+          : 'No prime received. Check your sandbox setup or retry.';
+    });
+  }
+
+  @override
+  void dispose() {
+    _fields?.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final fields = _fields;
+    final apple = defaultTargetPlatform == TargetPlatform.iOS;
+    final walletConfigured = merchantName.isNotEmpty &&
+        walletAmount > 0 &&
+        (!apple || appleMerchantId.isNotEmpty);
+    final enabled = _ready && !_busy;
     return MaterialApp(
       home: Scaffold(
-        appBar: AppBar(
-          title: const Text('Flutter TapPay SDK Example'),
-        ),
-        body: ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            Text('TapPay SDK initial result: $_isTapPayReady'),
-            Text('TapPay SDK version: $_tapPaySdkVersion'),
-            Text(_statusMessage),
-            const SizedBox(height: 12),
-            ListTile(
-              enabled: _isTapPayReady,
-              title: const Text('Get Prime by Payment Card'),
-              subtitle: const Text(
-                'Requires real sandbox credentials and a future card expiry date.',
-              ),
-              onTap: _isTapPayReady ? _getCardPrime : null,
-            ),
-            if (_isAndroid)
-              ListTile(
-                enabled: _isTapPayReady,
-                title: const Text('Start Google Pay'),
-                subtitle: const Text(
-                  'Android only. MainActivity must extend FlutterFragmentActivity.',
+        appBar: AppBar(title: const Text('TapPay sandbox')),
+        body: SingleChildScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(_status),
+              const SizedBox(height: 16),
+              if (fields != null) ...[
+                _exampleBox(
+                    'Card number',
+                    TapPayCardNumberField(
+                      controller: fields,
+                      style: const TextStyle(fontSize: 16),
+                    )),
+                Row(children: [
+                  Expanded(
+                      child: _exampleBox(
+                          'Expiry',
+                          TapPayExpiryField(
+                            controller: fields,
+                            placeholder: 'MM / YY',
+                          ))),
+                  const SizedBox(width: 12),
+                  Expanded(
+                      child: _exampleBox('Security code',
+                          TapPaySecurityCodeField(controller: fields))),
+                ]),
+                FilledButton(
+                  onPressed: enabled
+                      ? () => _run(() async =>
+                          (await fields.getPrime()).prime.isNotEmpty)
+                      : null,
+                  child: const Text('Test hosted card'),
                 ),
-                onTap: _isTapPayReady ? _requestGooglePay : null,
-              )
-            else
-              const ListTile(
-                enabled: false,
-                title: Text('Google Pay unavailable on this platform'),
-                subtitle: Text('The plugin exposes Google Pay for Android.'),
-              ),
-            const ListTile(
-              enabled: false,
-              title: Text('Apple Pay unavailable in this example'),
-              subtitle: Text(
-                'The Dart API exists, but the current iOS method-channel implementation does not wire Apple Pay calls.',
-              ),
-            ),
-            if (kIsWeb)
-              const ListTile(
-                enabled: false,
-                title: Text('Web setup not included'),
-                subtitle: Text(
-                  'Add TapPay JS to the host page before using web-specific APIs.',
+              ] else if (!kIsWeb) ...[
+                FilledButton(
+                  onPressed: enabled ? () => _run(_nativeCard) : null,
+                  child: const Text('Test sandbox card'),
                 ),
-              ),
-          ],
+                if (apple ||
+                    defaultTargetPlatform == TargetPlatform.android) ...[
+                  OutlinedButton(
+                    onPressed: enabled && walletConfigured
+                        ? () => _run(_wallet)
+                        : null,
+                    child: Text(apple ? 'Test Apple Pay' : 'Test Google Pay'),
+                  ),
+                  if (!walletConfigured)
+                    const Text('Provide wallet settings to enable this test.'),
+                  if (apple)
+                    const Text('This demo closes Apple Pay as unpaid.'),
+                ],
+              ],
+            ],
+          ),
         ),
       ),
     );
   }
+
+  // Decoration belongs to this example app, outside the plugin.
+  Widget _exampleBox(String label, Widget field) => Padding(
+        padding: const EdgeInsets.only(bottom: 16),
+        child: InputDecorator(
+          decoration: InputDecoration(
+              labelText: label, border: const OutlineInputBorder()),
+          child: SizedBox(height: 32, child: field),
+        ),
+      );
 }
