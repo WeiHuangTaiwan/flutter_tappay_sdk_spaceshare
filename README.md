@@ -7,8 +7,8 @@ owns the checkout. Your backend decides whether an order is paid.
 | Platform | Credit card | Apple Pay | Google Pay |
 | --- | --- | --- | --- |
 | Web | TapPay hosted fields | Payment Request API | TPDirect Google Pay |
-| iOS | Direct card tokenization | Native sheet and completion handle | Unsupported |
-| Android | Direct card tokenization | Unsupported | Native sheet |
+| iOS | Direct entry or opt-in `TPDForm` | Native sheet and completion handle | Unsupported |
+| Android | Direct entry or opt-in `TPDForm` | Unsupported | Native sheet |
 
 These are integration paths. Check merchant eligibility and test each enabled
 route on an eligible device before rollout. The two unsupported combinations
@@ -37,10 +37,11 @@ server merchant credentials on the backend.
 
 - Constructing a controller, reading `isAvailable` and calling `prepare`
   display nothing. The plugin supplies no widgets, styles, buttons or routes.
-- Only `attach` mounts hosted fields. Only an explicit wallet `getPrime()`
-  can start authorization. Set `allowProviderUI: false` to prohibit even these
-  provider surfaces. Web methods and native wallets then report `unavailable`
-  during preparation. Native direct card input still works.
+- Call `attach` for Web fields or `attachNativeForm` for native fields.
+  Only a wallet `getPrime()` can start wallet authorization.
+  Set `allowProviderUI: false` to block provider UI. Web methods and native
+  wallets then report `unavailable` during preparation. Native card preparation
+  and direct entry still work, but `attachNativeForm` reports `unavailable`.
 - Keep one controller per method, share a configuration and await preparation
   sequentially. `isAvailable` reflects the last successful preparation.
   Availability can change while the checkout is open.
@@ -82,13 +83,73 @@ v5.27.0 with integrity `sha256-Y5DT7PyroMWbvhccTEqrBQ5j4F4Lmf7mkRi6OdK6evM=`.
 It reuses a host-loaded SDK if present. In that case the host controls its
 version and integrity. Let the controller own setup and callbacks for the page.
 
-### iOS and Android
+### iOS and Android with TapPay's native form
+
+Use this option to let TapPay collect the card number, expiration date and
+security code within **one native platform view**. The app owns the view's
+placement and the submit button. The native SDK owns the input controls.
+Only field status and the tokenization result cross into Dart.
+
+1. Keep one `CreditCardController` for the checkout. Pass `onStatusChanged`
+   to refresh the app's validation state. Await `card.prepare()` before
+   building the host.
+2. Create an empty [iOS platform view](https://docs.flutter.dev/platform-integration/ios/platform-views)
+   or [Android platform view](https://docs.flutter.dev/platform-integration/android/platform-views).
+   Give it finite dimensions. Use the ID supplied by Flutter to attach the
+   form. The [sandbox example](example/lib/main.dart) handles view replacement,
+   attachment errors and the app's opt-in switch.
+
+```dart
+// In the host app, after successful preparation on iOS or Android.
+const type = CreditCardController.nativeFormViewType;
+Future<void> attach(int viewId) async {
+  try {
+    await card.attachNativeForm(viewId);
+  } on TapPayException catch (error) {
+    handleFormError(error.code);
+  }
+}
+
+final host = SizedBox(
+  width: 320,
+  height: 120,
+  child: defaultTargetPlatform == TargetPlatform.iOS
+      ? UiKitView(viewType: type, onPlatformViewCreated: attach)
+      : AndroidView(viewType: type, onPlatformViewCreated: attach),
+);
+```
+
+3. Check `card.canGetPrime` in the submit handler. Call `getPrime()` without
+   a `CardInput`. The native adapters use `TPDCard.setup(form)` and
+   `getPrime()` as described in TapPay's [iOS](https://docs.tappaysdk.com/tutorial/zh/ios/front.html)
+   and [Android](https://docs.tappaysdk.com/tutorial/zh/android/front.html) guides.
+
+```dart
+if (card.canGetPrime) {
+  final result = await card.getPrime();
+  await sendToBackend(result.prime);
+}
+```
+
+4. Call `card.detach()` before replacing the view or switching to direct
+   entry. Only one form can be attached at a time. A detached form can no
+   longer update status or return a prime. Await `card.dispose()` when done.
+
+The form uses TapPay's own validation. Its ready flag only indicates that
+tokenization can be requested. Direct `validate(input)` and `getPrime(input)`
+are rejected while a form is attached.
+
+**Expiry validation.** On iOS the plugin checks the month and year locally
+when the form updates and again at submission. Neither value enters Dart.
+The bundled Android SDK 3.9.1 exposes only form status codes and can mark a
+past expiry month as valid. Handle provider and backend rejections even when
+`canGetPrime` is true.
+
+### iOS and Android with direct entry
 
 Use only where your merchant configuration and card-data handling permit
-direct entry. TapPay's [iOS](https://docs.tappaysdk.com/tutorial/zh/ios/front.html)
-and [Android](https://docs.tappaysdk.com/tutorial/zh/android/front.html) guides
-describe their form integration. This package uses the bundled native
-`createToken` APIs. No provider form is created.
+direct entry. This remains the default native card path and uses the bundled
+`createToken` APIs. It creates no provider form.
 
 ```dart
 final card = CreditCardController(config);

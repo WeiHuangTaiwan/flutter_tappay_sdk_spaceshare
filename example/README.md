@@ -1,8 +1,9 @@
 # TapPay sandbox example
 
-The app owns the fields, buttons, messages and layout. It explicitly requests
-TapPay-hosted inputs on Web. The app forces sandbox mode, discards every
-prime, and reports iOS Apple Pay as unpaid. There is no payment backend.
+The app owns the layout, controls and messages. It requests TapPay-hosted
+fields on Web and offers an optional native TapPay form on iOS and Android.
+It forces sandbox mode, discards every prime and reports iOS Apple Pay as
+unpaid. There is no payment backend.
 
 ## Run
 
@@ -32,9 +33,8 @@ TapPay permissions. For native testing use a registered sandbox application
 ID or bundle ID in your test host, then replace `chrome` with its device ID.
 The default example identifiers may return TapPay status 12.
 
-- The first two settings enable cards. On Web enter only a TapPay sandbox
-  test card into the three frames. Native builds use the public test fixture
-  in `lib/main.dart`. Check validation with an expired date separately.
+- The first two settings enable cards. On Web, enter a TapPay sandbox test
+  card in the three hosted fields. For native testing, follow the steps below.
 - A merchant name and positive integer amount enable wallet preparation.
   Supply an Apple Merchant ID for Apple Pay. Google Web merchant ID is
   optional in sandbox. Configure the host and merchant as described in
@@ -46,6 +46,21 @@ The default example identifiers may return TapPay status 12.
   No wallet sheet should appear during setup or for these combinations.
 - Record platform, SDK versions, error code or success and cancellation behavior.
   Keep tokens, account identifiers, card data and client settings out of logs.
+
+## Test both native card paths
+
+1. Leave **Use native TapPay form** off and press **Test card prime**. The app
+   passes the public sandbox fixture from [main.dart](lib/main.dart) directly
+   to `getPrime(input)`. This is the default on iOS and Android.
+2. Turn the switch on. After card preparation, the app creates a bounded
+   `UiKitView` or `AndroidView` using `CreditCardController.nativeFormViewType`.
+   The creation callback passes only the view ID to `attachNativeForm`.
+3. Enter sandbox card details in the native `TPDForm`. Check that incomplete
+   input keeps **Test card prime** disabled. Once `canGetPrime` is true, press
+   the button. The app requests `getPrime()` without reading the card details.
+4. Turn the switch off to detach and remove the form. Turn it back on to
+   verify the new form starts empty and submission is disabled. If the form
+   fails to attach, the app shows a status and waits for you to reset it.
 
 ## Automated checks
 

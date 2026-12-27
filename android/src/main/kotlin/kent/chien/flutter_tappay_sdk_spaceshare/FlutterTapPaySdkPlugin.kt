@@ -22,6 +22,7 @@ class FlutterTapPaySdkPlugin internal constructor(
   private lateinit var channel: MethodChannel
   private val session = Any()
   private var configuration: Configuration? = null
+  internal val forms = TapPayFormViews(requests)
   private val googlePayHandler = GooglePayHandler(requests, session)
   private var activityPluginBinding: ActivityPluginBinding? = null
 
@@ -29,6 +30,8 @@ class FlutterTapPaySdkPlugin internal constructor(
     cards.context = binding.applicationContext
     channel = MethodChannel(binding.binaryMessenger, "flutter_tappay_sdk_spaceshare")
     channel.setMethodCallHandler(this)
+    forms.notify = { method, payload -> channel.invokeMethod(method, payload) }
+    binding.platformViewRegistry.registerViewFactory(TapPayFormViews.TYPE, forms)
   }
 
   override fun onAttachedToActivity(binding: ActivityPluginBinding) {
@@ -45,6 +48,7 @@ class FlutterTapPaySdkPlugin internal constructor(
   override fun onDetachedFromActivity() {
     activityPluginBinding?.removeActivityResultListener(googlePayHandler)
     activityPluginBinding = null
+    forms.clearHosts()
     googlePayHandler.detach()
   }
 
@@ -52,15 +56,17 @@ class FlutterTapPaySdkPlugin internal constructor(
     configuration = null
     if (requests.configuredSession === session) requests.configuredSession = null
     onDetachedFromActivity()
+    forms.notify = null
     channel.setMethodCallHandler(null)
   }
 
   override fun onMethodCall(call: MethodCall, result: Result) {
     val args = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
     when (call.method) {
-      "isValidCard" -> return result.success(CardInput.validated(args) != null)
+      "isValidCard" -> return result.success(!forms.attached && CardInput.validated(args) != null)
       "initPayment" -> return initialize(args, result::success)
-      "getPrimeByCardInfo", "initGooglePay", "requestGooglePay" -> {
+      "detachNativeForm" -> return forms.handle(call.method, args, result::success)
+      "attachNativeForm", "getPrimeByForm", "getPrimeByCardInfo", "initGooglePay", "requestGooglePay" -> {
         if (requests.configuredSession !== session) {
           return result.success(failure("invalidConfiguration", "Prepare the payment method before requesting a prime."))
         }
@@ -69,7 +75,12 @@ class FlutterTapPaySdkPlugin internal constructor(
     }
 
     when (call.method) {
-      "getPrimeByCardInfo" -> tokenize(args, primeReply(result))
+      "attachNativeForm" -> forms.handle(call.method, args, result::success)
+      "getPrimeByForm" -> forms.handle(call.method, args, primeReply(result))
+      "getPrimeByCardInfo" -> {
+        if (forms.attached) return result.success(failure("invalidInput", "Use the attached card form."))
+        tokenize(args, primeReply(result))
+      }
       "initGooglePay" -> googlePayHandler.initialize(
         merchantName = args["merchantName"] as? String,
         cardTypes = args["cardTypes"] as? List<*>,
@@ -95,7 +106,7 @@ class FlutterTapPaySdkPlugin internal constructor(
   }
 
   private fun initialize(args: Map<*, *>, reply: NativeReply) {
-    if (requests.pending != null) {
+    if (requests.pending != null || forms.ownedByAnotherEngine) {
       return reply(failure("busy", "Cannot reconfigure TapPay during a payment operation."))
     }
     val appId = args["appId"] as? Int
@@ -110,6 +121,7 @@ class FlutterTapPaySdkPlugin internal constructor(
     // A failed attempt must never authorize using an old merchant or environment.
     requests.configuredSession = null
     configuration = null
+    forms.detach()
     googlePayHandler.reset()
     if (appId == null || appId <= 0 || appKey.isNullOrBlank() || sandbox == null) {
       return reply(failure("invalidConfiguration", "Provide a positive appId, nonblank appKey and explicit isSandbox."))

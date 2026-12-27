@@ -2,6 +2,19 @@ import 'package:flutter/services.dart';
 
 import 'types.dart';
 
+/// A platform view can be reused. Its ID alone cannot identify a checkout.
+final class NativeFormBinding {
+  NativeFormBinding(this.viewId, this.bindingId);
+
+  final int viewId;
+  final String bindingId;
+
+  Map<String, Object> get arguments => {
+        'viewId': viewId,
+        'bindingId': bindingId,
+      };
+}
+
 /// The only native method-channel boundary. Never forward an exception or a
 /// provider's free-form message, as they can contain payment information.
 abstract final class NativeAdapter {
@@ -49,9 +62,57 @@ abstract final class NativeAdapter {
   static Future<bool> validate(CardInput input) async =>
       await _channel.invokeMethod<bool>('isValidCard', _input(input)) == true;
 
+  static Future<void> attachForm(
+    NativeFormBinding form,
+    void Function(CardStatus) onStatus,
+    void Function() onDisposed,
+  ) async {
+    // There is one prepared credit card controller per isolate. Install the
+    // listener before setup so an immediate provider update cannot be lost.
+    _channel.setMethodCallHandler((call) async {
+      final args = call.arguments;
+      if (args is! Map ||
+          args['viewId'] is! int ||
+          args['viewId'] != form.viewId ||
+          args['bindingId'] != form.bindingId) {
+        return;
+      }
+      if (call.method == 'nativeFormDisposed') {
+        _channel.setMethodCallHandler(null);
+        onDisposed();
+      } else if (call.method == 'nativeFormStatus') {
+        int code(String key) {
+          final value = args[key];
+          return value is int && value >= 0 && value <= 3 ? value : 1;
+        }
+
+        final number = code('number');
+        final expiry = code('expiry');
+        final ccv = code('ccv');
+        onStatus(CardStatus(
+          number: number,
+          expiry: expiry,
+          ccv: ccv,
+          canGetPrime: args['canGetPrime'] == true &&
+              number == 0 &&
+              expiry == 0 &&
+              ccv == 0,
+        ));
+      }
+    });
+    await _call('attachNativeForm', form.arguments);
+  }
+
+  static Future<void> detachForm(NativeFormBinding form) async {
+    _channel.setMethodCallHandler(null);
+    await _call('detachNativeForm', form.arguments);
+  }
+
   static Future<ProviderToken> getPrime(PaymentMethod method, String attempt,
-      WalletOrder? order, CardInput? input) async {
+      WalletOrder? order, CardInput? input, NativeFormBinding? form) async {
     final response = switch (method) {
+      PaymentMethod.creditCard when form != null =>
+        await _call('getPrimeByForm', form.arguments),
       PaymentMethod.creditCard =>
         await _call('getPrimeByCardInfo', _input(input!)),
       PaymentMethod.applePay => await _call('requestApplePay', {

@@ -394,3 +394,211 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(replies.count, 3)
   }
 }
+
+extension RunnerTests {
+  private func formView(_ plugin: FlutterTapPaySdkPlugin, _ viewId: Int64 = 3) throws -> TapPayFormView {
+    let frame = CGRect(x: 0, y: 0, width: 340, height: 96)
+    let view = plugin.formViews.create(withFrame: frame, viewIdentifier: viewId, arguments: nil)
+    return try XCTUnwrap(view as? TapPayFormView)
+  }
+
+  private func formStatus(_ number: Int, _ expiry: Int, _ ccv: Int) -> TPDStatus {
+    let status = TPDStatus()
+    status.cardNumberStatus = FormStatus(rawValue: number)!
+    status.expirationDateStatus = FormStatus(rawValue: expiry)!
+    status.ccvStatus = FormStatus(rawValue: ccv)!
+    return status
+  }
+
+  private var firstForm: [String: Any] { ["viewId": 3, "bindingId": "first"] }
+  private var nextForm: [String: Any] { ["viewId": 3, "bindingId": "next"] }
+
+  func testFormNeedsExplicitSetupAndAttachment() throws {
+    let plugin = FlutterTapPaySdkPlugin(configureSDK: { _, _, _ in })
+    let host = try formView(plugin)
+    XCTAssertTrue(host.view().subviews.isEmpty)
+    XCTAssertEqual(call(plugin, "attachNativeForm", firstForm)["code"] as? String, "invalidConfiguration")
+    XCTAssertEqual(call(plugin, "initPayment", setup)["success"] as? Bool, true)
+    XCTAssertTrue(host.view().subviews.isEmpty)
+    let invalid: [[String: Any]] = [
+      ["bindingId": "first"], ["viewId": 3], ["viewId": -1, "bindingId": "first"],
+      ["viewId": true, "bindingId": "first"], ["viewId": 3.0, "bindingId": "first"],
+      ["viewId": 3, "bindingId": " "], ["viewId": 3, "bindingId": "first", "extra": "unexpected"]
+    ]
+    for args in invalid {
+      XCTAssertEqual(call(plugin, "attachNativeForm", args)["code"] as? String, "invalidInput")
+    }
+    XCTAssertEqual(call(plugin, "attachNativeForm", ["viewId": 1, "bindingId": "missing"])["code"] as? String, "unavailable")
+    XCTAssertTrue(host.view().subviews.isEmpty)
+    XCTAssertEqual(call(plugin, "attachNativeForm", firstForm)["success"] as? Bool, true)
+    let original = try XCTUnwrap(host.form)
+    XCTAssertFalse(host.view().subviews.isEmpty)
+    XCTAssertFalse(host.canGetPrime)
+    XCTAssertEqual(call(plugin, "attachNativeForm", nextForm)["code"] as? String, "busy")
+    XCTAssertEqual(call(plugin, "getPrimeByForm", firstForm)["code"] as? String, "invalidInput")
+    XCTAssertEqual(call(plugin, "getPrimeByCardInfo", card)["code"] as? String, "invalidInput")
+    XCTAssertEqual(call(plugin, "initPayment", setup)["success"] as? Bool, true)
+    XCTAssertTrue(host.form === original)
+    XCTAssertEqual(call(plugin, "detachNativeForm", nextForm)["success"] as? Bool, true)
+    XCTAssertTrue(host.form === original)
+    for _ in 0..<2 {
+      XCTAssertEqual(call(plugin, "detachNativeForm", firstForm)["success"] as? Bool, true)
+    }
+    XCTAssertNil(host.form)
+    XCTAssertTrue(host.view().subviews.isEmpty)
+  }
+
+  func testFormStatusContainsOnlyValidationAndIgnoresReplacedFields() throws {
+    var events: [(String, [String: Any])] = []
+    let plugin = FlutterTapPaySdkPlugin(formViews: .init(currentExpiry: { _ in true }),
+                                       notify: { events.append(($0, $1)) }, configureSDK: { _, _, _ in })
+    let host = try formView(plugin)
+    _ = call(plugin, "initPayment", setup)
+    _ = call(plugin, "attachNativeForm", firstForm)
+    let field = try XCTUnwrap(host.form)
+    XCTAssertEqual(events.first?.0, "nativeFormStatus")
+    XCTAssertEqual(events.first?.1["number"] as? Int, 1)
+    host.receive(formStatus(0, 2, 3), from: field)
+    let event = try XCTUnwrap(events.last?.1)
+    XCTAssertEqual(Set(event.keys), ["viewId", "bindingId", "number", "expiry", "ccv", "canGetPrime"])
+    XCTAssertEqual(event["viewId"] as? Int64, 3)
+    XCTAssertEqual(event["bindingId"] as? String, "first")
+    XCTAssertEqual(event["number"] as? Int, 0)
+    XCTAssertEqual(event["expiry"] as? Int, 2)
+    XCTAssertEqual(event["ccv"] as? Int, 3)
+    XCTAssertEqual(event["canGetPrime"] as? Bool, false)
+    host.receive(formStatus(0, 0, 0), from: field)
+    XCTAssertTrue(host.canGetPrime)
+    _ = call(plugin, "detachNativeForm", firstForm)
+    XCTAssertEqual(events.last?.0, "nativeFormDisposed")
+    XCTAssertFalse(host.canGetPrime)
+    _ = call(plugin, "attachNativeForm", nextForm)
+    let count = events.count
+    host.receive(formStatus(0, 0, 0), from: field)
+    XCTAssertEqual(events.count, count)
+    XCTAssertFalse(host.canGetPrime)
+    XCTAssertEqual(call(plugin, "getPrimeByForm", firstForm)["code"] as? String, "invalidInput")
+    _ = call(plugin, "initPayment", [:])
+    XCTAssertNil(host.form)
+    XCTAssertEqual(events.last?.0, "nativeFormDisposed")
+    XCTAssertEqual(events.last?.1["bindingId"] as? String, "next")
+  }
+
+  func testFormRequestsIsolateTimeoutDetachAndDuplicateCallbacks() throws {
+    var callbacks = [FlutterTapPaySdkPlugin.Completion]()
+    var timeout: DispatchWorkItem?
+    let plugin = FlutterTapPaySdkPlugin(formViews: .init(currentExpiry: { _ in true }),
+                                       tokenizeForm: { _, reply in callbacks.append(reply) },
+                                       scheduleCardTimeout: { timeout = $0 }, getDeviceId: { "device" },
+                                       configureSDK: { _, _, _ in })
+    let host = try formView(plugin)
+    _ = call(plugin, "initPayment", setup)
+    _ = call(plugin, "attachNativeForm", firstForm)
+    host.receive(formStatus(0, 0, 0), from: try XCTUnwrap(host.form))
+    var replies = [[String: Any]]()
+    func request(_ args: [String: Any]) {
+      plugin.handle(FlutterMethodCall(methodName: "getPrimeByForm", arguments: args)) {
+        if let row = $0 as? [String: Any] { replies.append(row) }
+      }
+    }
+    request(firstForm)
+    let first = try XCTUnwrap(callbacks.first)
+    XCTAssertEqual(call(plugin, "getPrimeByForm", firstForm)["code"] as? String, "busy")
+    XCTAssertEqual(call(plugin, "getPrimeByCardInfo", card)["code"] as? String, "busy")
+    XCTAssertEqual(call(plugin, "initPayment", setup)["code"] as? String, "busy")
+    timeout?.perform()
+    XCTAssertEqual(replies.last?["code"] as? String, "timedOut")
+    request(firstForm)
+    let second = try XCTUnwrap(callbacks.last)
+    first("stale", nil, nil)
+    drainCallbacks()
+    XCTAssertEqual(replies.count, 1)
+    _ = call(plugin, "detachNativeForm", nextForm)
+    XCTAssertEqual(replies.count, 1)
+    _ = call(plugin, "detachNativeForm", firstForm)
+    XCTAssertEqual(replies.last?["code"] as? String, "cancelled")
+    _ = call(plugin, "attachNativeForm", nextForm)
+    host.receive(formStatus(0, 0, 0), from: try XCTUnwrap(host.form))
+    request(nextForm)
+    second("detached", nil, nil)
+    let current = try XCTUnwrap(callbacks.last)
+    current("fresh", "0002", nil)
+    current(nil, nil, 123)
+    drainCallbacks()
+    XCTAssertEqual(replies.count, 3)
+    XCTAssertEqual(replies.last?["prime"] as? String, "fresh")
+    XCTAssertEqual(replies.last?["cardLastFour"] as? String, "0002")
+    XCTAssertEqual(replies.last?["deviceId"] as? String, "device")
+    request(nextForm)
+    callbacks.last?("  ", nil, 101)
+    drainCallbacks()
+    XCTAssertEqual(replies.last?["code"] as? String, "providerFailure")
+    XCTAssertEqual(replies.last?["status"] as? Int, 101)
+  }
+
+  func testFormExpiryNormalizesProviderComponentsAndRejectsMalformedDates() throws {
+    let calendar = Calendar(identifier: .gregorian)
+    let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 31)))
+    XCTAssertTrue(TapPayFormView.validExpiry(month: "12", year: "26", now: now))
+    XCTAssertTrue(TapPayFormView.validExpiry(month: "1", year: "2027", now: now))
+    let invalid: [(String?, String?)] = [
+      ("11", "26"), ("11", "2026"), ("00", "27"), ("13", "27"), ("1x", "27"),
+      ("12", "1927"), ("12", "203"), ("12", "２７"), ("12", nil), (nil, "27")
+    ]
+    for (mm, yy) in invalid {
+      XCTAssertFalse(TapPayFormView.validExpiry(month: mm, year: yy, now: now))
+    }
+  }
+
+  func testExpiryIsCheckedWhenEditingAndAgainAtSubmission() throws {
+    var valid = false
+    var event: [String: Any]?
+    let plugin = FlutterTapPaySdkPlugin(formViews: .init(currentExpiry: { _ in valid }),
+      notify: { _, args in event = args }, tokenizeForm: { _, _ in XCTFail("Unexpected token request") },
+      configureSDK: { _, _, _ in })
+    let host = try formView(plugin)
+    _ = call(plugin, "initPayment", setup)
+    _ = call(plugin, "attachNativeForm", firstForm)
+    let field = try XCTUnwrap(host.form)
+    host.receive(formStatus(0, 0, 0), from: field)
+    XCTAssertFalse(host.canGetPrime)
+    XCTAssertEqual(event?["expiry"] as? Int, 2)
+    valid = true
+    host.receive(formStatus(0, 0, 0), from: field)
+    XCTAssertTrue(host.canGetPrime)
+    valid = false
+    XCTAssertEqual(call(plugin, "getPrimeByForm", firstForm)["code"] as? String, "invalidInput")
+    XCTAssertFalse(host.canGetPrime)
+    XCTAssertEqual(event?["expiry"] as? Int, 2)
+    XCTAssertEqual(event?["canGetPrime"] as? Bool, false)
+  }
+
+  func testFormHostReleaseCancelsPendingRequestAndAllowsReuse() throws {
+    var disposed: [[String: Any]] = []
+    var callback: FlutterTapPaySdkPlugin.Completion?
+    let plugin = FlutterTapPaySdkPlugin(formViews: .init(currentExpiry: { _ in true }), notify: { method, args in
+      if method == "nativeFormDisposed" { disposed.append(args) }
+    }, tokenizeForm: { _, reply in callback = reply }, configureSDK: { _, _, _ in })
+    var replies = [[String: Any]]()
+    _ = call(plugin, "initPayment", setup)
+    try autoreleasepool {
+      let host = try formView(plugin)
+      _ = call(plugin, "attachNativeForm", firstForm)
+      host.receive(formStatus(0, 0, 0), from: try XCTUnwrap(host.form))
+      plugin.handle(FlutterMethodCall(methodName: "getPrimeByForm", arguments: firstForm)) {
+        if let row = $0 as? [String: Any] { replies.append(row) }
+      }
+      withExtendedLifetime(host) { XCTAssertNotNil(callback) }
+    }
+    drainCallbacks()
+    XCTAssertEqual(disposed.count, 1)
+    XCTAssertEqual(disposed.first?["bindingId"] as? String, "first")
+    XCTAssertEqual(replies.first?["code"] as? String, "cancelled")
+    let replacement = try formView(plugin)
+    XCTAssertEqual(call(plugin, "attachNativeForm", nextForm)["success"] as? Bool, true)
+    callback?("late", nil, nil)
+    drainCallbacks()
+    XCTAssertEqual(replies.count, 1)
+    XCTAssertFalse(replacement.canGetPrime)
+  }
+}

@@ -11,12 +11,15 @@ public final class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
 
   private struct CardRequest {
     let id: UUID
+    let binding: TapPayFormID?
     let timeout: DispatchWorkItem
     let reply: (TapPayResult) -> Void
   }
 
   typealias ConfigureSDK = (Int32, String, TPDServerType) -> Void
-  typealias Tokenize = (String, String, String, String, @escaping (String?, String?, Int?) -> Void) -> Void
+  typealias Completion = (String?, String?, Int?) -> Void
+  typealias Tokenize = (String, String, String, String, @escaping Completion) -> Void
+  typealias TokenizeForm = (TPDForm, @escaping Completion) -> Void
 
   // TPDSetup is process-wide. A second Flutter engine must initialize explicitly
   // and must not replace the first engine's configuration mid-request.
@@ -25,12 +28,19 @@ public final class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
   private let applePay: ApplePayHandler
   private let configureSDK: ConfigureSDK
   private let tokenize: Tokenize
+  let formViews: TapPayFormView.Factory
+  private var binding: TapPayFormID?
+  private let notify: (String, [String: Any]) -> Void
+  private let tokenizeForm: TokenizeForm
   private let getDeviceId: () -> String?
   private let scheduleCardTimeout: (DispatchWorkItem) -> Void
   private var pendingCard: CardRequest?
   private var busy: Bool { pendingCard != nil || applePay.busy }
 
   init(applePay: ApplePayHandler = ApplePayHandler(),
+       formViews: TapPayFormView.Factory = TapPayFormView.Factory(),
+       notify: @escaping (String, [String: Any]) -> Void = { _, _ in },
+       tokenizeForm: @escaping TokenizeForm = FlutterTapPaySdkPlugin.getFormPrime,
        scheduleCardTimeout: @escaping (DispatchWorkItem) -> Void = {
          DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: $0)
        },
@@ -38,6 +48,9 @@ public final class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
        configureSDK: @escaping ConfigureSDK = { TPDSetup.setWithAppId($0, withAppKey: $1, with: $2) },
        tokenize: @escaping Tokenize = FlutterTapPaySdkPlugin.createToken) {
     self.applePay = applePay
+    self.formViews = formViews
+    self.notify = notify
+    self.tokenizeForm = tokenizeForm
     self.scheduleCardTimeout = scheduleCardTimeout
     self.configureSDK = configureSDK
     self.tokenize = tokenize
@@ -46,7 +59,9 @@ public final class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
 
   public static func register(with registrar: FlutterPluginRegistrar) {
     let channel = FlutterMethodChannel(name: "flutter_tappay_sdk_spaceshare", binaryMessenger: registrar.messenger())
-    registrar.addMethodCallDelegate(FlutterTapPaySdkPlugin(), channel: channel)
+    let plugin = FlutterTapPaySdkPlugin(notify: { channel.invokeMethod($0, arguments: $1) })
+    registrar.register(plugin.formViews, withId: "flutter_tappay_sdk_spaceshare/tpd_form")
+    registrar.addMethodCallDelegate(plugin, channel: channel)
   }
 
   public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -60,7 +75,28 @@ public final class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
     case "initPayment":
       reply(initialize(args))
     case "isValidCard":
-      result(Self.validatedCard(args) != nil)
+      result(binding == nil && Self.validatedCard(args) != nil)
+    case "attachNativeForm", "detachNativeForm", "getPrimeByForm":
+      guard let id = TapPayFormID(args) else {
+        return reply(.failure(.invalidInput, "Invalid form identity."))
+      }
+      if call.method == "detachNativeForm" {
+        if binding == id { detachForm() }
+        return reply(.ok())
+      }
+      guard configuration != nil else {
+        return reply(.failure(.invalidConfiguration, "Prepare the controller first."))
+      }
+      guard !busy else { return reply(.failure(.busy, "A payment request is in progress.")) }
+      if call.method == "attachNativeForm" {
+        reply(attachForm(id))
+      } else {
+        guard binding == id, let form = formViews.host(for: id)?.readyForm() else {
+          return reply(.failure(.invalidInput, "The form is not ready for tokenization."))
+        }
+        let callback = beginCard(binding: id, reply: reply)
+        tokenizeForm(form, callback)
+      }
     case "initApplePay", "requestApplePay", "getPrimeByCardInfo":
       guard configuration != nil else {
         return reply(.failure(.invalidConfiguration, "Prepare the controller first."))
@@ -109,7 +145,35 @@ public final class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
   private func reset() {
     configuration = nil
     applePay.reset()
+    detachForm()
     if Self.owner === self { Self.owner = nil }
+  }
+
+  private func attachForm(_ id: TapPayFormID) -> TapPayResult {
+    if let active = binding {
+      return active == id ? .ok() : .failure(.busy, "Detach the current form first.")
+    }
+    guard let host = formViews.host(for: id) else {
+      return .failure(.unavailable, "The native form host is unavailable.")
+    }
+    binding = id
+    guard host.mount(id: id, notify: notify, onDisposed: { [weak self] in
+      if self?.binding == id { self?.detachForm() }
+    }) else {
+      binding = nil
+      return .failure(.providerFailure, "Unable to create the native form.")
+    }
+    return .ok()
+  }
+
+  private func detachForm() {
+    guard let id = binding else { return }
+    binding = nil
+    formViews.host(for: id)?.dispose()
+    notify("nativeFormDisposed", id.arguments)
+    if let pending = pendingCard, pending.binding == id {
+      finishCard(pending.id, .failure(.cancelled, "The native form was detached."))
+    }
   }
 
   // The SDK's flags alone are insufficient to enforce a calendar expiry.
@@ -139,16 +203,20 @@ public final class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
     guard args["isSandbox"] == nil else {
       return reply(.failure(.invalidConfiguration, "Set the environment only during initialization."))
     }
-    guard let (number, month, year, cvv) = Self.validatedCard(args) else {
+    guard binding == nil, let (number, month, year, cvv) = Self.validatedCard(args) else {
       return reply(.failure(.invalidInput, "Invalid or expired card."))
     }
+    tokenize(number, month, year, cvv, beginCard(binding: nil, reply: reply))
+  }
+
+  private func beginCard(binding: TapPayFormID?, reply: @escaping (TapPayResult) -> Void) -> Completion {
     let id = UUID()
     let timeout = DispatchWorkItem { [weak self] in
       self?.finishCard(id, .failure(.timedOut, "Card tokenization timed out."))
     }
-    pendingCard = CardRequest(id: id, timeout: timeout, reply: reply)
+    pendingCard = CardRequest(id: id, binding: binding, timeout: timeout, reply: reply)
     scheduleCardTimeout(timeout)
-    tokenize(number, month, year, cvv) { [weak self] prime, lastFour, status in
+    return { [weak self] prime, lastFour, status in
       DispatchQueue.main.async { [weak self] in
         guard let token = prime?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
           self?.finishCard(id, .failure(.providerFailure, "Card tokenization failed.", status: status))
@@ -164,6 +232,14 @@ public final class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
     pendingCard = nil
     pending.timeout.cancel()
     pending.reply(response)
+  }
+
+  private static func getFormPrime(_ form: TPDForm, completion: @escaping Completion) {
+    // A fresh provider card and a fresh request ID isolate every attempt.
+    TPDCard.setup(form)
+      .onSuccessCallback { prime, info, _, _ in completion(prime, info?.lastFour, nil) }
+      .onFailureCallback { status, _ in completion(nil, nil, status) }
+      .getPrime()
   }
 
   private static func createToken(number: String, month: String, year: String, cvv: String,

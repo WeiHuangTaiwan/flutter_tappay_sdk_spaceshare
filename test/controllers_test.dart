@@ -28,6 +28,23 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   final calls = <MethodCall>[];
   Object? Function(MethodCall)? mock;
+  Future<void> fromNative(
+      String method, Map<Object?, Object?> arguments) async {
+    final data = channel.codec.encodeMethodCall(MethodCall(method, arguments));
+    await messenger.handlePlatformMessage(channel.name, data, null);
+  }
+
+  Future<void> update(Map<Object?, Object?> binding,
+          [Map<String, Object?> changes = const {}]) =>
+      fromNative('nativeFormStatus', {
+        ...binding,
+        'number': 0,
+        'expiry': 0,
+        'ccv': 0,
+        'canGetPrime': true,
+        ...changes,
+      });
+
   setUp(() {
     calls.clear();
     mock = null;
@@ -39,7 +56,8 @@ void main() {
         'success': true,
         if (call.method == 'requestApplePay')
           'attemptId': call.arguments['attemptId'],
-        if (call.method.startsWith('request') ||
+        if (call.method == 'getPrimeByForm' ||
+            call.method.startsWith('request') ||
             call.method == 'getPrimeByCardInfo')
           'prime': 'fake-token',
       };
@@ -79,6 +97,137 @@ void main() {
             unorderedEquals(['cardNumber', 'mm', 'yy', 'cvv']));
         await card.dispose();
         await expectLater(card.prepare(), _fails(TapPayError.disposed));
+      });
+
+      test('form uses status and view identity without sending card input',
+          () async {
+        final statuses = <CardStatus>[];
+        final card =
+            CreditCardController(_config, onStatusChanged: statuses.add);
+        addTearDown(card.dispose);
+        await expectLater(
+            card.attachNativeForm(0), _fails(TapPayError.unavailable));
+        expect(calls, isEmpty);
+        await card.prepare();
+        expect(calls.single.method, 'initPayment');
+        await expectLater(
+            card.attachNativeForm(-1), _fails(TapPayError.invalidInput));
+        await card.attachNativeForm(0);
+        expect(calls.last.method, 'attachNativeForm');
+        final binding = calls.last.arguments as Map;
+        expect(binding.keys, unorderedEquals(['viewId', 'bindingId']));
+        expect(binding['viewId'], 0);
+        expect(binding['bindingId'], isNotEmpty);
+        await expectLater(card.attachNativeForm(1), _fails(TapPayError.busy));
+        await expectLater(card.getPrime(), _fails(TapPayError.invalidInput));
+        await expectLater(
+            card.getPrime(_card), _fails(TapPayError.invalidInput));
+        await expectLater(
+            card.validate(_card), _fails(TapPayError.invalidInput));
+        await update(binding, {'ccv': 3, 'canGetPrime': false});
+        expect(statuses.single.ccv, 3);
+        expect(card.canGetPrime, isFalse);
+        await update(binding, {'expiry': '0'});
+        expect(card.canGetPrime, isFalse);
+        await update(binding, {'canGetPrime': false});
+        expect(card.canGetPrime, isFalse);
+        expect(calls, hasLength(2));
+        await update(binding);
+        expect(card.canGetPrime, isTrue);
+        final token = await card.getPrime();
+        expect(calls.last.method, 'getPrimeByForm');
+        expect(calls.last.arguments, binding);
+        expect(token.method, PaymentMethod.creditCard);
+        expect(token.prime, 'fake-token');
+        expect(token.applePayCompletion, isNull);
+        await card.dispose();
+        expect(calls.last.method, 'detachNativeForm');
+        expect(calls.last.arguments, binding);
+        expect(card.canGetPrime, isFalse);
+        final count = statuses.length;
+        await update(binding);
+        expect(statuses, hasLength(count));
+        await expectLater(
+            card.attachNativeForm(0), _fails(TapPayError.disposed));
+      });
+
+      test('provider UI opt-out allows direct cards but forbids native forms',
+          () async {
+        final card = CreditCardController(const TapPayConfig(
+            appId: 1,
+            appKey: 'fixture',
+            isSandbox: true,
+            allowProviderUI: false));
+        addTearDown(card.dispose);
+        await card.prepare();
+        await expectLater(
+            card.attachNativeForm(3), _fails(TapPayError.unavailable));
+        await card.getPrime(_card);
+        expect(
+            calls.map((c) => c.method), ['initPayment', 'getPrimeByCardInfo']);
+      });
+
+      test('view reuse rejects stale updates, stale disposal and late primes',
+          () async {
+        final card = CreditCardController(_config);
+        addTearDown(card.dispose);
+        await card.prepare();
+        await card.attachNativeForm(8);
+        final previous = calls.last.arguments as Map;
+        await update(previous);
+        final pending = Completer<Object>();
+        mock = (call) => call.method == 'getPrimeByForm'
+            ? pending.future
+            : {'success': true};
+        final late =
+            expectLater(card.getPrime(), _fails(TapPayError.cancelled));
+        await expectLater(card.getPrime(), _fails(TapPayError.busy));
+        card.detach();
+        expect(card.canGetPrime, isFalse);
+        pending.complete({'success': true, 'prime': 'late'});
+        await late;
+        mock = null;
+        await card.attachNativeForm(8);
+        final current = calls.last.arguments as Map;
+        expect(current['bindingId'], isNot(previous['bindingId']));
+        await update(previous);
+        await update(current, {'viewId': 2});
+        expect(card.canGetPrime, isFalse);
+        await update(current);
+        await fromNative('nativeFormDisposed', previous);
+        expect(card.canGetPrime, isTrue);
+        await fromNative('nativeFormDisposed', current);
+        await update(current);
+        expect(card.canGetPrime, isFalse);
+        await expectLater(card.getPrime(), _fails(TapPayError.invalidInput));
+        await card.getPrime(_card);
+        expect(calls.last.method, 'getPrimeByCardInfo');
+      });
+
+      test('failed or interrupted native attachment cannot stay ready',
+          () async {
+        final card = CreditCardController(_config);
+        addTearDown(card.dispose);
+        await card.prepare();
+        mock = (_) => {'success': false, 'code': 'unavailable'};
+        await expectLater(
+            card.attachNativeForm(5), _fails(TapPayError.unavailable));
+        expect(card.canGetPrime, isFalse);
+        final pending = Completer<Object>();
+        mock = (call) => call.method == 'attachNativeForm'
+            ? pending.future
+            : {'success': true};
+        final late = expectLater(
+            card.attachNativeForm(5), _fails(TapPayError.cancelled));
+        card.detach();
+        pending.complete({'success': true});
+        await late;
+        expect(card.canGetPrime, isFalse);
+        mock = null;
+        await card.attachNativeForm(5);
+        await update(calls.last.arguments as Map);
+        mock = (_) => {'success': true, 'prime': '  '};
+        await expectLater(card.getPrime(), _fails(TapPayError.providerFailure));
       });
 
       test('keeps valid optional metadata and discards malformed values',

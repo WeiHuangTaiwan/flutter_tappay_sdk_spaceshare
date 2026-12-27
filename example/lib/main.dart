@@ -38,6 +38,9 @@ class _MyAppState extends State<MyApp> {
   final _hosts = <int, Object>{};
   bool _ready = false;
   bool _busy = false;
+  bool _useNativeForm = false;
+  bool _attachingForm = false;
+  int _formVersion = 0;
   String _status = 'Supply sandbox settings to enable payment methods.';
 
   @override
@@ -100,6 +103,58 @@ class _MyAppState extends State<MyApp> {
     }
   }
 
+  void _toggleNativeForm(bool enabled) {
+    if (_busy || enabled == _useNativeForm) return;
+    _formVersion++;
+    if (!enabled) _card.detach();
+    setState(() {
+      _useNativeForm = enabled;
+      _attachingForm = enabled;
+      _status = enabled
+          ? 'Connecting the sandbox form…'
+          : 'Using the built-in sandbox card.';
+    });
+  }
+
+  Future<void> _attachNativeForm(int version, int viewId) async {
+    bool active() => mounted && _useNativeForm && version == _formVersion;
+    if (!active()) return;
+    String message;
+    try {
+      await _card.attachNativeForm(viewId);
+      message = 'Enter a sandbox test card in the TapPay form.';
+    } on TapPayException catch (error) {
+      message =
+          'Form unavailable (${error.code.name}). Toggle it off to reset.';
+    }
+    if (!active()) return;
+    setState(() {
+      _attachingForm = false;
+      _status = message;
+    });
+  }
+
+  Widget _nativeForm() {
+    final version = _formVersion;
+    void attach(int viewId) => unawaited(_attachNativeForm(version, viewId));
+    const type = CreditCardController.nativeFormViewType;
+    final view = defaultTargetPlatform == TargetPlatform.iOS
+        ? UiKitView(viewType: type, onPlatformViewCreated: attach)
+        : AndroidView(viewType: type, onPlatformViewCreated: attach);
+    // Reserve two rows and a finite width, including in narrow split views.
+    return LayoutBuilder(
+      key: ValueKey(version),
+      builder: (context, bounds) => SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: SizedBox(
+          width: bounds.maxWidth < 280 ? 280 : bounds.maxWidth,
+          height: 120,
+          child: view,
+        ),
+      ),
+    );
+  }
+
   Future<void> _request(Future<TapPayPrime> Function() request) async {
     setState(() => _busy = true);
     String message;
@@ -144,13 +199,20 @@ class _MyAppState extends State<MyApp> {
 
   @override
   Widget build(BuildContext context) {
-    final enabled = _ready && !_busy;
+    final enabled = _ready && !_busy && !_attachingForm;
+    final useFields = kIsWeb || _useNativeForm;
+    final native = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.iOS ||
+            defaultTargetPlatform == TargetPlatform.android);
     return MaterialApp(
       home: Scaffold(
         appBar: AppBar(title: const Text('TapPay sandbox')),
         body: Center(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
+            padding: EdgeInsets.symmetric(
+              horizontal: _useNativeForm ? 16 : 24,
+              vertical: 24,
+            ),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 440),
               child: Column(
@@ -165,11 +227,24 @@ class _MyAppState extends State<MyApp> {
                     _field('Expiry MM / YY', 1),
                     _field('Security code', 2),
                   ],
+                  if (native && _ready && _card.isAvailable) ...[
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Use native TapPay form'),
+                      subtitle: Text(_useNativeForm
+                          ? 'Sandbox test cards only'
+                          : 'Using the built-in sandbox card'),
+                      value: _useNativeForm,
+                      onChanged: _busy ? null : _toggleNativeForm,
+                    ),
+                    if (_useNativeForm) _nativeForm(),
+                  ],
                   FilledButton(
                     onPressed: enabled &&
-                            (kIsWeb ? _card.canGetPrime : _card.isAvailable)
-                        ? () => _request(
-                            () => _card.getPrime(kIsWeb ? null : _testCard))
+                            (useFields ? _card.canGetPrime : _card.isAvailable)
+                        ? () => _request(() => useFields
+                            ? _card.getPrime()
+                            : _card.getPrime(_testCard))
                         : null,
                     child: const Text('Test card prime'),
                   ),

@@ -1,5 +1,8 @@
 ## 0.5.0
 
+- Add optional iOS and Android `TPDForm` support to `CreditCardController`.
+  The host creates a platform view and calls `attachNativeForm(viewId)`.
+  Native direct entry remains the default.
 - Breaking change. Use the public import and `CreditCardController`,
   `ApplePayController` or `GooglePayController`. Remove platform imports,
   field widgets, legacy payment helpers and cardholder-only tokenization.
@@ -9,7 +12,7 @@
   Google Pay and Android Apple Pay as unsupported before calling TapPay.
 - Return typed failures and a nonblank prime with optional provider metadata.
   Bind iOS Apple Pay completion to the originating attempt.
-- Reject expired native cards, blank results and overlapping requests.
+- Reject expired direct-entry cards, blank results and overlapping requests.
   Quarantine late Web callbacks and stale native results.
 - Update the sandbox example, migration instructions and regression coverage.
 

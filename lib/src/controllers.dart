@@ -32,6 +32,8 @@ abstract base class _Controller {
   static final _owners = <PaymentMethod, _Controller>{};
   static bool _busy = false;
   static final _random = Random.secure();
+  static String _newId() => List.generate(
+      16, (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
   bool _prepared = false;
   bool _disposed = false;
   WalletOrder? _order;
@@ -133,11 +135,10 @@ abstract base class _Controller {
         _prepared = true;
       }, ready: false);
 
-  Future<TapPayPrime> _tokenize([CardInput? input]) => _run(() async {
+  Future<TapPayPrime> _tokenize([CardInput? input, NativeFormBinding? form]) =>
+      _run(() async {
         _requireIdleSheet();
-        final id = List.generate(16,
-                (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'))
-            .join();
+        final id = _newId();
         final apple = !kIsWeb && _method == PaymentMethod.applePay;
         if (apple) {
           _deadline = null;
@@ -148,7 +149,7 @@ abstract base class _Controller {
           // before calling a Web wallet or browser activation can be lost.
           final token = await (kIsWeb
               ? _web.getPrime(_method).timeout(const Duration(seconds: 30))
-              : NativeAdapter.getPrime(_method, id, _order, input));
+              : NativeAdapter.getPrime(_method, id, _order, input, form));
           _check();
           if (token.prime.trim().isEmpty) {
             throw const TapPayException(TapPayError.providerFailure);
@@ -207,15 +208,62 @@ final class CreditCardController extends _Controller {
   CreditCardController(TapPayConfig config, {this.onStatusChanged})
       : super(config, PaymentMethod.creditCard);
 
+  /// The host app uses this type to create an empty native platform view.
+  static const nativeFormViewType = 'flutter_tappay_sdk_spaceshare/tpd_form';
+
   final void Function(CardStatus)? onStatusChanged;
   CardStatus _status = const CardStatus();
   int _generation = 0;
+  NativeFormBinding? _form;
+  Future<void>? _removal;
 
-  /// Web per-field validation state. Use validate(input) for native cards.
+  /// Validation state for attached Web fields or a native TapPay form.
+  /// Use validate(input) for direct native card entry.
   CardStatus get status => _status;
   bool get canGetPrime => isAvailable && _status.canGetPrime;
 
-  Future<void> prepare() => _prepare(null);
+  Future<void> prepare() async {
+    try {
+      await _prepare(null);
+    } finally {
+      if (!isAvailable && _form != null) detach();
+    }
+  }
+
+  /// Explicitly mount TapPay's native form in the host's platform view.
+  /// Pass the ID received by the host's onPlatformViewCreated callback.
+  /// Call detach() before replacing an existing form.
+  Future<void> attachNativeForm(int viewId) => _run(() async {
+        if (kIsWeb) {
+          throw const TapPayException(TapPayError.unsupportedPlatform);
+        }
+        if (!_config.allowProviderUI) {
+          throw const TapPayException(TapPayError.unavailable);
+        }
+        if (viewId < 0 || viewId > 0x7fffffff) {
+          throw const TapPayException(TapPayError.invalidInput);
+        }
+        if (_form != null) throw const TapPayException(TapPayError.busy);
+        final form = NativeFormBinding(viewId, _Controller._newId());
+        _form = form;
+        try {
+          await NativeAdapter.attachForm(form, (status) {
+            if (_form != form) return;
+            _status = status;
+            onStatusChanged?.call(status);
+          }, () {
+            if (_form != form) return;
+            _form = null;
+            _generation++;
+            _status = const CardStatus();
+            onStatusChanged?.call(_status);
+          });
+          if (_form != form) throw const TapPayException(TapPayError.cancelled);
+        } catch (_) {
+          if (_form == form) detach();
+          rethrow;
+        }
+      });
 
   /// The caller owns the three HTML elements. Only TapPay receives Web data.
   Future<void> attach(WebCardFields fields) => _run(() async {
@@ -234,25 +282,39 @@ final class CreditCardController extends _Controller {
         }
       });
 
+  /// Invalidate all pending form updates immediately. Native messages are
+  /// ordered on one channel, so the next attachment follows this removal.
   void detach() {
     _generation++;
     _status = const CardStatus();
     if (kIsWeb) _web.detach();
+    final form = _form;
+    _form = null;
+    if (form != null) {
+      _removal = NativeAdapter.detachForm(form).catchError((Object _) {
+        // The native view or engine may already have been torn down.
+      });
+    }
   }
 
   Future<bool> validate(CardInput input) => _run(() async {
-        if (kIsWeb) throw const TapPayException(TapPayError.invalidInput);
+        if (kIsWeb || _form != null) {
+          throw const TapPayException(TapPayError.invalidInput);
+        }
         return NativeAdapter.validate(input);
       });
 
-  /// Pass card details only on native platforms. On Web call without input.
+  /// Call with no arguments for either kind of hosted form. Pass card details
+  /// only for direct native entry when no provider form is attached.
   Future<TapPayPrime> getPrime([CardInput? input]) async {
     _check();
-    if (kIsWeb ? input != null || !canGetPrime : input == null) {
+    final form = _form;
+    final hosted = kIsWeb || form != null;
+    if (hosted ? input != null || !canGetPrime : input == null) {
       throw const TapPayException(TapPayError.invalidInput);
     }
     final generation = _generation;
-    final result = await _tokenize(input);
+    final result = await _tokenize(input, form);
     if (generation != _generation) {
       throw const TapPayException(TapPayError.cancelled);
     }
@@ -260,9 +322,10 @@ final class CreditCardController extends _Controller {
   }
 
   @override
-  Future<void> dispose() {
+  Future<void> dispose() async {
     detach();
-    return super.dispose();
+    await super.dispose();
+    await _removal;
   }
 }
 
