@@ -1,6 +1,6 @@
 PODS:
   - Flutter (1.0.0)
-  - flutter_tappay_sdk_spaceshare (0.4.0):
+  - flutter_tappay_sdk_spaceshare (0.5.0):
     - Flutter
 
 DEPENDENCIES:
@@ -15,7 +15,7 @@ EXTERNAL SOURCES:
 
 SPEC CHECKSUMS:
   Flutter: 71a624a5bc0c04062bf19101d501e466baf2fb47
-  flutter_tappay_sdk_spaceshare: 3c85d7cb1594866509141dfdbf1f329a37f71212
+  flutter_tappay_sdk_spaceshare: 018ddf9f5e49f8075c1bf13a16a10a8e9c5dc930
 
 PODFILE CHECKSUM: 70d9d25280d0dd177a5f637cdb0f0b0b12c6a189
 

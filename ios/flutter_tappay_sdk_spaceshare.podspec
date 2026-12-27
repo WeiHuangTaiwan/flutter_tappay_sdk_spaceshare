@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'flutter_tappay_sdk_spaceshare'
-  s.version          = '0.4.0'
+  s.version          = '0.5.0'
   s.summary          = 'TapPay credit card and Apple Pay integration for Flutter on iOS.'
   s.description      = <<-DESC
 Uses the bundled TapPay iOS SDK to generate card and Apple Pay primes for server-side payment.

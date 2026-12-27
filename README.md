@@ -1,205 +1,211 @@
 # flutter_tappay_sdk_spaceshare
 
-A community Flutter plugin for TapPay, maintained by SpaceShare Limited. TapPay
-provides the underlying SDKs. This independent package handles client-side
-tokenization. Your app owns the checkout design and your server processes payments.
+A community Flutter plugin maintained by SpaceShare Limited. Version 0.5.0
+exposes three controllers for obtaining single-use TapPay primes. Your app
+owns the checkout. Your backend decides whether an order is paid.
 
-| Platform | Card entry | Wallet |
-| --- | --- | --- |
-| Web | Three individually placed TapPay Fields | Outside this plugin |
-| Android | Native card validation and tokenization | Google Pay |
-| iOS | Native card validation and tokenization | Apple Pay |
+| Platform | Credit card | Apple Pay | Google Pay |
+| --- | --- | --- | --- |
+| Web | TapPay hosted fields | Payment Request API | TPDirect Google Pay |
+| iOS | Direct card tokenization | Native sheet and completion handle | Unsupported |
+| Android | Direct card tokenization | Unsupported | Native sheet |
 
-## Install
+These are integration paths. Check merchant eligibility and test each enabled
+route on an eligible device before rollout. The two unsupported combinations
+throw `TapPayError.unsupportedPlatform` before any provider call. There is no
+automatic browser fallback.
 
-Use Flutter 3.22 or later and Dart 3.4 or later. For reproducible builds, replace
-`main` with a tested commit SHA and commit the app's lockfile.
+## Start a checkout
 
-```yaml
-dependencies:
-  flutter_tappay_sdk_spaceshare:
-    git:
-      url: https://github.com/WeiHuangTaiwan/flutter_tappay_sdk_spaceshare.git
-      ref: main
-```
+Use Flutter 3.22 or later with Dart 3.4 or later. Pin the package to a tested
+Git commit in the consuming app and commit its lockfile. For a local checkout
+use a path dependency pointing at this directory. All methods share one import.
 
 ```dart
 import 'package:flutter_tappay_sdk_spaceshare/flutter_tappay_sdk_spaceshare.dart';
-```
 
-See the [sandbox example](example/README.md) for a runnable app. Provide the
-TapPay client App ID and App Key for the selected environment from your app.
-
-## Web card fields
-
-Create one controller in the checkout's `initState` and call `fields.dispose()`
-when leaving the checkout. Keep the controller and the field keys stable while
-the user types. The page supports one active group of three fields.
-
-```dart
-fields = TapPayWebFieldsController(
-  appId: appId,
-  appKey: appKey,
+final config = TapPayConfig(
+  appId: clientAppId,
+  appKey: clientAppKey,
   isSandbox: true,
-  onValidityChanged: (valid) {
-    if (mounted) setState(() => canSubmit = valid);
-  },
-  onLoadError: showCheckoutError,
 );
 ```
 
-Place each field in a box with finite width and height. Here the app chooses a
-column and a row. The three widgets add no padding, borders, backgrounds, labels,
-icons or cardholder name. Use a regular app text field for the name.
+Choose the environment explicitly. Use the client App Key for the registered
+bundle ID, Android application ID or Web origin. Keep the partner key and
+server merchant credentials on the backend.
+
+- Constructing a controller, reading `isAvailable` and calling `prepare`
+  display nothing. The plugin supplies no widgets, styles, buttons or routes.
+- Only `attach` mounts hosted fields. Only an explicit wallet `getPrime()`
+  can start authorization. Set `allowProviderUI: false` to prohibit even these
+  provider surfaces. Web methods and native wallets then report `unavailable`
+  during preparation. Native direct card input still works.
+- Keep one controller per method, share a configuration and await preparation
+  sequentially. `isAvailable` reflects the last successful preparation.
+  Availability can change while the checkout is open.
+- Dispose every controller when leaving checkout. On Web, reload the page
+  before changing the credentials or environment.
+
+## Credit card
+
+### Web
+
+Use the app's platform views to create three distinct empty, connected HTML
+`div` elements with finite dimensions. Keep the elements and controller
+stable while the buyer types. The [example](example/lib/main.dart) uses
+`HtmlElementView.fromTagName` and [waits for DOM attachment](example/lib/hosts_web.dart).
 
 ```dart
-Column(
-  crossAxisAlignment: CrossAxisAlignment.stretch,
-  children: [
-    SizedBox(
-      height: 38,
-      child: TapPayCardNumberField(
-        controller: fields,
-        placeholder: 'Card number',
-        style: const TextStyle(fontSize: 16, color: Color(0xff182034)),
-      ),
-    ),
-    Row(
-      children: [
-        Expanded(child: SizedBox(
-          height: 38,
-          child: TapPayExpiryField(controller: fields, placeholder: 'MM / YY'),
-        )),
-        Expanded(child: SizedBox(
-          height: 38,
-          child: TapPaySecurityCodeField(controller: fields, placeholder: 'CVC'),
-        )),
-      ],
-    ),
-  ],
-)
+final card = CreditCardController(config, onStatusChanged: onCardStatus);
+await card.prepare();
+await card.attach(WebCardFields(
+  number: numberDiv,
+  expiry: expiryDiv,
+  ccv: securityCodeDiv,
+));
+
+// In the app's submit handler
+if (card.canGetPrime) {
+  final result = await card.getPrime();
+  await sendToBackend(result.prime);
+}
 ```
 
-Use `fields.canGetPrime` to enable submission and `onStatusChanged` for inline
-errors. `status.number`, `status.expiry` and `status.ccv` carry TapPay's codes
-(`0` valid, `1` empty, `2` invalid, `3` editing). Full card data stays inside
-the hosted iframes. No DOM selectors or app-side JavaScript calls are needed.
+`CardStatus` reports `number`, `expiry` and `ccv` codes. Zero means valid,
+one empty, two invalid and three editing. Gate submission on `canGetPrime`.
+The plugin rejects raw card input on Web. Call `detach()` before removing
+the hosts. `dispose()` also detaches and invalidates late results.
 
-On confirmation, disable the submit button through the whole backend request.
-The app supplies `submitOrder` and handles failures.
+The adapter loads [TPDirect Web](https://docs.tappaysdk.com/tutorial/zh/web/front.html)
+v5.27.0 with integrity `sha256-Y5DT7PyroMWbvhccTEqrBQ5j4F4Lmf7mkRi6OdK6evM=`.
+It reuses a host-loaded SDK if present. In that case the host controls its
+version and integrity. Let the controller own setup and callbacks for the page.
+
+### iOS and Android
+
+Use only where your merchant configuration and card-data handling permit
+direct entry. TapPay's [iOS](https://docs.tappaysdk.com/tutorial/zh/ios/front.html)
+and [Android](https://docs.tappaysdk.com/tutorial/zh/android/front.html) guides
+describe their form integration. This package uses the bundled native
+`createToken` APIs. No provider form is created.
 
 ```dart
-if (!fields.canGetPrime || submitting) return;
-setState(() => submitting = true);
+final card = CreditCardController(config);
 try {
-  final TapPayWebPrimeResult token = await fields.getPrime();
-  await submitOrder(
-    prime: token.prime,
-    cardholderName: nameController.text,
-    deviceId: token.deviceId,
+  await card.prepare();
+  final input = CardInput(
+    cardNumber: digits, dueMonth: mm, dueYear: yy, cvv: securityCode,
   );
+  if (await card.validate(input)) {
+    final result = await card.getPrime(input);
+    await sendToBackend(result.prime);
+  }
 } finally {
-  if (mounted) setState(() => submitting = false);
+  await card.dispose();
 }
 ```
 
-- `prime` is a one-time token. `cardLastFour` preserves leading zeros.
-  `cardLastFour` and `deviceId` are empty strings when unavailable.
-- Calls made before validation, during another request or after detachment fail
-  with `StateError`. `TapPayWebPrimeException` includes a provider status when
-  available. Handle request timeouts separately. Never log payment payloads.
-- `placeholder` defaults to an empty string. Supported `TextStyle` values are
-  `fontFamily`, `fontSize`, `fontWeight`, `fontStyle`, `height` and `color`.
-  TapPay applies these at setup. To change the configuration or retry a load
-  failure, dispose the old controller and mount a new one. This clears input.
-  Fonts inside an iframe depend on the browser and TapPay's
-  [supported styles](https://docs.tappaysdk.com/tutorial/zh/reference.html).
-- The plugin loads [TPDirect v5.27.0](https://github.com/TapPay/tappay-web-example/releases/tag/v5.27.0)
-  with subresource integrity when all fields mount. An existing host-managed
-  SDK takes precedence. Avoid a second script or a separate `card.setup` call.
-  Configure your site's content security policy for TapPay scripts, frames
-  and requests as described in the [Web guide](https://docs.tappaysdk.com/tutorial/zh/web/front.html).
-- Migrating from 0.3.x? Web requests with raw card arguments now fail. Use the
-  controller for new checkouts. Apps managing their own TapPay Fields can
-  still call `setupWebSDK` and `getWebPrime` for a token string.
+Use digits only and two-digit month and year. The current month is valid
+through its last day. Do not log or persist card input, provider responses,
+device identifiers or primes.
 
-## Native initialization
+## Wallets
 
-Initialize the native SDK before using cards or wallets. Check all result
-objects for `success == true` and handle cancellation, exceptions and timeouts.
+Provide the final order before enabling the app's approved wallet button.
+Prepare again whenever the amount, currency or merchant changes. Contact and
+address collection are off.
 
 ```dart
-final sdk = FlutterTapPaySdk();
-final init = await sdk.initTapPay(appId: appId, appKey: appKey, isSandbox: true);
-if (init?.success != true) return;
-```
-
-For native card payments use `isCardValid` and `getCardPrime` with `cardNumber`,
-`dueMonth`, `dueYear` and `cvv`. Use two digits for the month and year. Keep
-sensitive values out of logs and persistent state.
-
-### Android Google Pay
-
-- Use Java 17, Android SDK 36, minSdk 23 or higher and
-  `android.enableJetifier=true`. The plugin exposes its bundled TapPay AAR
-  via a local Ivy repository restricted to the TapPay module. Allow project
-  repositories in Gradle. Remove any duplicate AAR from the host project.
-- The [example manifest](example/android/app/src/main/AndroidManifest.xml)
-  shows how to resolve a library label conflict with `tools:replace="android:label"`.
-  The plugin registers the Google Pay metadata and activity result listener.
-- Complete [TapPay Google Pay setup](https://docs.tappaysdk.com/google-pay/zh/front.html)
-  for the host app. Reinitialize Google Pay if the Android activity is recreated.
-
-```dart
-final ready = await sdk.initGooglePay(merchantName: merchantName);
-if (ready?.success != true) return;
-final result = await sdk.requestGooglePay(price: total, currencyCode: 'TWD');
-if (result?.success == true && result?.prime?.isNotEmpty == true) {
-  await payOnServer(result!.prime!);
-}
-```
-
-Only request contact information you need. TapPay Android 3.9.1 supports
-`isShippingAddressRequired`. The deprecated Android `isBillingAddressRequired`
-argument also requests shipping information. Both default to off.
-
-### iOS Apple Pay
-
-Use CocoaPods for the bundled iOS SDK. Configure the Apple Pay capability,
-Apple Merchant ID, signing and certificate in the host app and
-[TapPay Portal](https://docs.tappaysdk.com/apple-pay/zh/portal.html).
-Pass the Apple Merchant ID matching the entitlements to `initApplePay`.
-See [TapPay's Apple Pay guide](https://docs.tappaysdk.com/apple-pay/zh/front.html).
-
-```dart
-final ready = await sdk.initApplePay(
+final apple = ApplePayController(config);
+await apple.prepare(WalletOrder(
   merchantId: appleMerchantId,
-  merchantName: merchantName,
-);
-if (ready?.success != true) return;
-final result = await sdk.requestApplePay(
-  cartItems: [CartItem(name: itemName, price: total)],
-  countryCode: 'TW',
+  merchantName: storeName,
+  amount: finalAmount,
+  label: orderLabel,
   currencyCode: 'TWD',
-);
-if (result?.success != true || result?.prime?.isNotEmpty != true) return;
-var paid = false;
-try {
-  paid = await payOnServer(result!.prime!);
-} finally {
-  await sdk.applePayResult(result: paid);
+  countryCode: 'TW',
+));
+
+// Invoke this directly from the app's Apple Pay button.
+Future<void> onApplePayPressed() async {
+  final result = await apple.getPrime();
+  var paid = false;
+  try {
+    paid = await confirmOnBackend(result.prime);
+  } finally {
+    await result.applePayCompletion?.complete(paid: paid);
+  }
 }
 ```
 
-Send line items with a positive total. The SDK adds the total automatically.
-After receiving a prime, report the backend decision once, including failure.
-The plugin closes the sheet as unpaid after 90 seconds without a decision.
-Reconcile ambiguous network outcomes with your server before retrying.
+On iOS, keep the controller alive through the server response and call
+`complete` once on that result's handle. The handle cannot finish another
+sheet. Disposal or expiration closes an outstanding decision as unpaid.
+The native decision timeout is 90 seconds. Reconcile unknown outcomes with
+the backend before retrying. Web Apple Pay has no separate completion handle.
 
-## Server boundary
+```dart
+final google = GooglePayController(config);
+await google.prepare(WalletOrder(
+  merchantId: googleWebMerchantId,
+  merchantName: storeName,
+  amount: finalAmount,
+  label: orderLabel,
+));
 
-Send the prime promptly to your own authenticated backend over HTTPS.
-Keep TapPay's `partner_key` and payment `merchant_id` on the server. Have the
-server verify the order, amount, currency and payment status and prevent duplicate
-charges. Only the server can confirm payment. See the
-[TapPay backend API](https://docs.tappaysdk.com/tutorial/zh/back.html).
+// Invoke this directly from the app's Google Pay button.
+Future<void> onGooglePayPressed() async {
+  final result = await google.getPrime();
+  await sendToBackend(result.prime);
+}
+```
+
+- **Web** requires a secure origin and supported browser. Complete
+  [Apple domain registration](https://docs.tappaysdk.com/apple-pay/en/portal.html)
+  and use the Apple Merchant ID. For Google Pay the adapter loads Google's
+  `pay.js`. Google Web merchant ID is optional in sandbox and required in
+  production. Start authorization in the user gesture, before any asynchronous
+  work. See [TapPay browser compatibility](https://docs.tappaysdk.com/google-pay/en/reference.html#sdk-compatibility)
+  and [Google button requirements](https://developers.google.com/pay/api/web/guides/brand-guidelines).
+- **iOS** uses CocoaPods with TPDirect 2.17.0. Configure Apple Pay entitlement,
+  matching merchant ID, signing, certificates and TapPay Portal settings.
+  See the [Apple Pay guide](https://docs.tappaysdk.com/apple-pay/en/front.html).
+- **Android** bundles TPDirect 3.9.1. Use Java 17, compile SDK 36, minimum
+  SDK 23 and `android.enableJetifier=true`. Allow the plugin's restricted
+  local Ivy repository. Remove duplicate AARs. See the [example manifest](example/android/app/src/main/AndroidManifest.xml)
+  for label conflicts and the [Google Pay guide](https://docs.tappaysdk.com/google-pay/zh/front.html)
+  for onboarding. Re-prepare after activity recreation. Android uses the
+  merchant name and does not need the Google Web merchant ID.
+
+## Results and failures
+
+`TapPayPrime` contains a nonblank `prime`, `method`, `attemptId`, optional
+`cardLastFour` as text, optional `deviceId`, and the iOS-only completion
+handle. Send the prime promptly to an authenticated backend over HTTPS.
+[TapPay's backend guide](https://docs.tappaysdk.com/tutorial/en/back.html)
+describes a single-use prime lifetime of 90 seconds. The server must verify
+the order, amount, currency and final status and prevent duplicate charges.
+
+Catch `TapPayException`. Its `code` is one of `unsupportedPlatform`,
+`unavailable`, `invalidConfiguration`, `invalidInput`, `busy`, `cancelled`,
+`timedOut`, `providerFailure` or `disposed`. A numeric provider `status`
+may be available. The SDK excludes free-form provider messages. On Web a
+timed-out request keeps its callback reserved until the original reply arrives.
+If it never arrives, reload the page before retrying. Discard expired attempts.
+
+## Migration from 0.4.0
+
+This is a breaking release. Migrate callers before changing the dependency pin.
+
+| Previous integration | Replacement |
+| --- | --- |
+| Platform imports and separate setup calls | Public import, `TapPayConfig` and controller `prepare` |
+| Web controller and three exported field widgets | App-owned containers and `CreditCardController.attach` |
+| Separate native, Web and universal card methods | `CreditCardController.getPrime` |
+| Card validation and device lookup | `validate`, `status`, `canGetPrime` and result metadata |
+| Wallet requests and global Apple result | Wallet `getPrime` and attempt-bound `applePayCompletion` |
+| Cardholder-only prime, version query and extra mappings | Removed |
+
+For setup, test commands and a sandbox checklist see the
+[example guide](example/README.md).

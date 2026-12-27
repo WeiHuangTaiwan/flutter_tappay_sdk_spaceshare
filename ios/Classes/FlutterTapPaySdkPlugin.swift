@@ -1,145 +1,177 @@
-// ios/Classes/FlutterTapPaySdkPlugin.swift
 import Flutter
-import UIKit
+import Foundation
 import TPDirect
 
-public class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
-  private let applePay = ApplePayHandler()
-  private var didInitializeTapPay = false
+public final class FlutterTapPaySdkPlugin: NSObject, FlutterPlugin {
+  private struct Configuration: Equatable {
+    let appId: Int32
+    let appKey: String
+    let isSandbox: Bool
+  }
+
+  private struct CardRequest {
+    let id: UUID
+    let timeout: DispatchWorkItem
+    let reply: (TapPayResult) -> Void
+  }
+
+  typealias ConfigureSDK = (Int32, String, TPDServerType) -> Void
+  typealias Tokenize = (String, String, String, String, @escaping (String?, String?, Int?) -> Void) -> Void
+
+  // TPDSetup is process-wide. A second Flutter engine must initialize explicitly
+  // and must not replace the first engine's configuration mid-request.
+  private static weak var owner: FlutterTapPaySdkPlugin?
+  private var configuration: Configuration?
+  private let applePay: ApplePayHandler
+  private let configureSDK: ConfigureSDK
+  private let tokenize: Tokenize
+  private let getDeviceId: () -> String?
+  private let scheduleCardTimeout: (DispatchWorkItem) -> Void
+  private var pendingCard: CardRequest?
+  private var busy: Bool { pendingCard != nil || applePay.busy }
+
+  init(applePay: ApplePayHandler = ApplePayHandler(),
+       scheduleCardTimeout: @escaping (DispatchWorkItem) -> Void = {
+         DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: $0)
+       },
+       getDeviceId: @escaping () -> String? = { TPDSetup.shareInstance().getDeviceId() },
+       configureSDK: @escaping ConfigureSDK = { TPDSetup.setWithAppId($0, withAppKey: $1, with: $2) },
+       tokenize: @escaping Tokenize = FlutterTapPaySdkPlugin.createToken) {
+    self.applePay = applePay
+    self.scheduleCardTimeout = scheduleCardTimeout
+    self.configureSDK = configureSDK
+    self.tokenize = tokenize
+    self.getDeviceId = getDeviceId
+  }
 
   public static func register(with registrar: FlutterPluginRegistrar) {
     let channel = FlutterMethodChannel(name: "flutter_tappay_sdk_spaceshare", binaryMessenger: registrar.messenger())
-    let instance = FlutterTapPaySdkPlugin()
-    registrar.addMethodCallDelegate(instance, channel: channel)
+    registrar.addMethodCallDelegate(FlutterTapPaySdkPlugin(), channel: channel)
   }
 
   public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-    let args = call.arguments as? [String: Any]
+    let args = call.arguments as? [String: Any] ?? [:]
+    let deviceId = getDeviceId
+    func reply(_ value: TapPayResult) {
+      result(value.toDictionary(deviceId: value.prime == nil ? nil : deviceId()))
+    }
 
     switch call.method {
-    case "sdkVersion":
-      result(TPDSetup.version())
-
     case "initPayment":
-      let appId = args?["appId"] as? Int
-      let appKey = args?["appKey"] as? String
-      let isSandbox = args?["isSandbox"] as? Bool ?? false
-
-      initTapPay(appId: appId, appKey: appKey, isSandbox: isSandbox) { res in
-        result(res)
-      }
-
+      reply(initialize(args))
     case "isValidCard":
-      let cardNumber = args?["cardNumber"] as? String
-      let mm = args?["mm"] as? String
-      let yy = args?["yy"] as? String
-      let cvv = args?["cvv"] as? String
-      let ok = validateCard(cardNumber: cardNumber, expiryMonth: mm, expiryYear: yy, cvv: cvv)
-      result(ok)
-
-    case "getPrimeByCardInfo":
-      let cardNumber = args?["cardNumber"] as? String
-      let mm = args?["mm"] as? String
-      let yy = args?["yy"] as? String
-      let cvv = args?["cvv"] as? String
-      let cardholder = args?["cardholder"] as? [String:Any]
-
-      createTokenByCardInfo(cardNumber: cardNumber, expiryMonth: mm, expiryYear: yy, cvv: cvv, cardholder: cardholder) { res in
-        result(res)
+      result(Self.validatedCard(args) != nil)
+    case "initApplePay", "requestApplePay", "getPrimeByCardInfo":
+      guard configuration != nil else {
+        return reply(.failure(.invalidConfiguration, "Prepare the controller first."))
       }
-
-    case "getCardholderInfoPrime":
-      let response: [String: Any?] = [
-        "success": false,
-        "status": nil,
-        "message": "getCardholderInfoPrime is not implemented on iOS without card info. Use getCardPrime with cardholder parameter.",
-        "prime": nil,
-        "cardholder": nil
-      ]
-      result(response)
-
-    case "initGooglePay":
-      // Not implemented on iOS (Google Pay is Android-only)
-      let res: [String: Any?] = [
-        "success": false,
-        "message": "Google Pay is only available on Android."
-      ]
-      result(res)
-
-    case "requestGooglePay":
-      let res: [String: Any?] = [
-        "success": false,
-        "message": "Google Pay is only available on Android."
-      ]
-      result(res)
-
-    case "initApplePay":
-      result(applePay.configure(args ?? [:]).toDictionary())
-
-    case "requestApplePay":
-      guard didInitializeTapPay else {
-        result(ApplePayPaymentResult(success: false, status: nil, message: "Call initTapPay first.", prime: nil).toDictionary())
-        return
+      guard !busy else {
+        return reply(.failure(.busy, "A payment request is in progress."))
       }
-      applePay.request(args ?? [:]) { response in
-        result(response.toDictionary())
+      if call.method == "initApplePay" {
+        reply(applePay.configure(args))
+      } else if call.method == "requestApplePay" {
+        applePay.request(args, reply: reply)
+      } else {
+        requestCard(args, reply: reply)
       }
-
     case "applePayResult":
-      result(applePay.report(args?["result"] as? Bool).toDictionary())
-
+      reply(applePay.report(channelBool(args["result"]), attemptId: args["attemptId"] as? String))
+    case "cancelApplePay":
+      reply(applePay.cancel(attemptId: args["attemptId"] as? String))
     default:
       result(FlutterMethodNotImplemented)
     }
   }
 
-  // MARK: - Init TapPay
-  private func initTapPay(appId: Int?, appKey: String?, isSandbox: Bool, onResult: @escaping ([String:Any?]) -> Void) {
-    guard let appId = appId, appId > 0, let nativeId = Int32(exactly: appId),
-          let appKey = appKey, !appKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-      didInitializeTapPay = false
-      onResult(["success": false, "message": "A positive 32-bit appId and a nonblank appKey are required."])
-      return
+  private func initialize(_ args: [String: Any]) -> TapPayResult {
+    guard Self.owner?.busy != true else {
+      return .failure(.busy, "A payment request is in progress.")
     }
+    guard let number = args["appId"] as? NSNumber, channelBool(number) == nil,
+          !CFNumberIsFloatType(number), let appId = number as? Int,
+          appId > 0, let nativeId = Int32(exactly: appId),
+          let appKey = args["appKey"] as? String, !appKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          let sandbox = channelBool(args["isSandbox"]) else {
+      Self.owner?.reset()
+      return .failure(.invalidConfiguration, "Provide a positive 32-bit appId, an appKey and an explicit environment.")
+    }
+    let next = Configuration(appId: nativeId, appKey: appKey, isSandbox: sandbox)
+    if configuration == next { return .ok() }
 
-    let serverType: TPDServerType = isSandbox ? .sandBox : .production
-    TPDSetup.setWithAppId(nativeId, withAppKey: appKey, with: serverType)
-    didInitializeTapPay = true
-
-    onResult(["success": true, "message": nil])
+    Self.owner?.reset()
+    configureSDK(nativeId, appKey, sandbox ? .sandBox : .production)
+    configuration = next
+    Self.owner = self
+    return .ok()
   }
 
-  // MARK: - Validate Card
-  private func validateCard(cardNumber: String?, expiryMonth: String?, expiryYear: String?, cvv: String?) -> Bool {
-    guard let cardNumber = cardNumber, let mm = expiryMonth, let yy = expiryYear, let cvv = cvv else {
-      return false
-    }
-    let validation = TPDCard.validate(withCardNumber: cardNumber, withDueMonth: mm, withDueYear: yy, withCCV: cvv)
-    return (validation?.isCardNumberValid ?? false) && (validation?.isExpiryDateValid ?? false) && (validation?.isCCVValid ?? false)
+  private func reset() {
+    configuration = nil
+    applePay.reset()
+    if Self.owner === self { Self.owner = nil }
   }
 
-  // MARK: - Create Token by Card Info (getPrimeByCardInfo)
-  private func createTokenByCardInfo(cardNumber: String?, expiryMonth: String?, expiryYear: String?, cvv: String?, cardholder: [String:Any]?, onResult: @escaping ([String:Any?]) -> Void) {
-    guard let cardNumber = cardNumber, let expiryMonth = expiryMonth, let expiryYear = expiryYear, let cvv = cvv else {
-      let res = CreateCardTokenByCardInfoResult(success: false, status: nil, message: "Missing required parameters for \"getPrimeByCardInfo\" method.", prime: nil)
-      onResult(res.toDictionary())
-      return
-    }
+  // The SDK's flags alone are insufficient to enforce a calendar expiry.
+  // The current month remains valid until its last day, in the local time zone.
+  static func validExpiry(month: String, year: String, now: Date = Date()) -> Bool {
+    guard month.utf8.count == 2, year.utf8.count == 2,
+          (month + year).utf8.allSatisfy({ (48...57).contains($0) }),
+          let mm = Int(month), (1...12).contains(mm), let yy = Int(year) else { return false }
+    let calendar = Calendar(identifier: .gregorian)
+    let currentYear = calendar.component(.year, from: now)
+    return (2000 + yy, mm) >= (currentYear, calendar.component(.month, from: now))
+  }
 
-    // TapPay requires createToken for setWithCardNumber. Calling getPrime here returns 88011.
-    TPDCard.setWithCardNumber(cardNumber, withDueMonth: expiryMonth, withDueYear: expiryYear, withCCV: cvv)
-      .onSuccessCallback({ (prime: String?, cardInfo: TPDCardInfo?, someString: String?, extraInfo: [AnyHashable: Any]?) in
-        var result = CreateCardTokenByCardInfoResult(success: true, status: nil, message: nil, prime: prime).toDictionary()
-        if let ch = cardholder {
-          // echo provided cardholder back to Dart so server can use it
-          result["cardholder"] = ch
+  private static func validatedCard(_ args: [String: Any]) -> (String, String, String, String)? {
+    guard let number = args["cardNumber"] as? String, (12...19).contains(number.utf8.count),
+          let month = args["mm"] as? String, let year = args["yy"] as? String,
+          let cvv = args["cvv"] as? String, (3...4).contains(cvv.utf8.count),
+          number.utf8.allSatisfy({ (48...57).contains($0) }),
+          cvv.utf8.allSatisfy({ (48...57).contains($0) }),
+          validExpiry(month: month, year: year),
+          let validation = TPDCard.validate(withCardNumber: number, withDueMonth: month, withDueYear: year, withCCV: cvv),
+          validation.isCardNumberValid, validation.isExpiryDateValid, validation.isCCVValid else { return nil }
+    return (number, month, year, cvv)
+  }
+
+  private func requestCard(_ args: [String: Any], reply: @escaping (TapPayResult) -> Void) {
+    guard args["isSandbox"] == nil else {
+      return reply(.failure(.invalidConfiguration, "Set the environment only during initialization."))
+    }
+    guard let (number, month, year, cvv) = Self.validatedCard(args) else {
+      return reply(.failure(.invalidInput, "Invalid or expired card."))
+    }
+    let id = UUID()
+    let timeout = DispatchWorkItem { [weak self] in
+      self?.finishCard(id, .failure(.timedOut, "Card tokenization timed out."))
+    }
+    pendingCard = CardRequest(id: id, timeout: timeout, reply: reply)
+    scheduleCardTimeout(timeout)
+    tokenize(number, month, year, cvv) { [weak self] prime, lastFour, status in
+      DispatchQueue.main.async { [weak self] in
+        guard let token = prime?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
+          self?.finishCard(id, .failure(.providerFailure, "Card tokenization failed.", status: status))
+          return
         }
-        onResult(result)
-      })
-      .onFailureCallback({ (status: Int, message: String) in
-        let res = CreateCardTokenByCardInfoResult(success: false, status: status, message: message, prime: nil)
-        onResult(res.toDictionary())
-      })
+        self?.finishCard(id, .ok(prime: token, cardLastFour: lastFour))
+      }
+    }
+  }
+
+  private func finishCard(_ id: UUID, _ response: TapPayResult) {
+    guard let pending = pendingCard, pending.id == id else { return }
+    pendingCard = nil
+    pending.timeout.cancel()
+    pending.reply(response)
+  }
+
+  private static func createToken(number: String, month: String, year: String, cvv: String,
+                                  completion: @escaping (String?, String?, Int?) -> Void) {
+    // The direct-card API requires createToken. getPrime here returns 88011.
+    TPDCard.setWithCardNumber(number, withDueMonth: month, withDueYear: year, withCCV: cvv)
+      .onSuccessCallback { prime, info, _, _ in completion(prime, info?.lastFour, nil) }
+      .onFailureCallback { status, _ in completion(nil, nil, status) }
       .createToken(withGeoLocation: "UNKNOWN")
   }
 }

@@ -1,3 +1,18 @@
+## 0.5.0
+
+- Breaking change. Use the public import and `CreditCardController`,
+  `ApplePayController` or `GooglePayController`. Remove platform imports,
+  field widgets, legacy payment helpers and cardholder-only tokenization.
+- Require an explicit environment. Keep all app UI in the host. Attach Web
+  fields explicitly and start wallets only from the host's payment action.
+- Add Apple Pay and Google Pay on supported browsers. Report native iOS
+  Google Pay and Android Apple Pay as unsupported before calling TapPay.
+- Return typed failures and a nonblank prime with optional provider metadata.
+  Bind iOS Apple Pay completion to the originating attempt.
+- Reject expired native cards, blank results and overlapping requests.
+  Quarantine late Web callbacks and stale native results.
+- Update the sandbox example, migration instructions and regression coverage.
+
 ## 0.4.0
 
 - Add three unstyled TapPay Web fields, a shared controller, per-field

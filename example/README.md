@@ -1,43 +1,72 @@
 # TapPay sandbox example
 
-This app demonstrates hosted Web fields, native card tokenization, Android
-Google Pay and iOS Apple Pay. It starts with payments disabled when settings
-are missing. It discards the prime and has no payment backend.
+The app owns the fields, buttons, messages and layout. It explicitly requests
+TapPay-hosted inputs on Web. The app forces sandbox mode, discards every
+prime, and reports iOS Apple Pay as unpaid. There is no payment backend.
 
-From `example/`, supply your own sandbox client settings from environment
-variables in your shell.
+## Run
 
-```sh
-flutter pub get
-flutter run -d chrome \
-  --dart-define=TAPPAY_APP_ID="$TAPPAY_APP_ID" \
-  --dart-define=TAPPAY_APP_KEY="$TAPPAY_APP_KEY"
+Keep settings in a private JSON file outside the repository. Values supplied
+at build time can be extracted from the compiled app. Only use sandbox
+client settings. Never use a partner key or commit the file.
+
+```json
+{
+  "TAPPAY_APP_ID": 12345,
+  "TAPPAY_APP_KEY": "replace-with-client-key",
+  "TAPPAY_MERCHANT_NAME": "Example store",
+  "WALLET_AMOUNT_TWD": 10,
+  "APPLE_MERCHANT_ID": "merchant.example",
+  "GOOGLE_MERCHANT_ID": ""
+}
 ```
 
-For Android or iOS, use your device ID in place of `chrome`. Add
-`--dart-define=TAPPAY_MERCHANT_NAME="$TAPPAY_MERCHANT_NAME"` and
-`--dart-define=WALLET_AMOUNT_TWD="$WALLET_AMOUNT_TWD"` (positive integer)
-to enable the wallet button. For Apple Pay also provide
-`--dart-define=APPLE_MERCHANT_ID="$APPLE_MERCHANT_ID"` and configure the
-matching Apple Pay capability in Xcode. Follow the [host app setup](../README.md)
-and use a supported test device. This example closes Apple Pay as unpaid.
+```sh
+cd example
+flutter pub get
+flutter run -d chrome --dart-define-from-file=/absolute/path/to/settings.json
+```
 
-Use sandbox test cards only. The native test button uses a public test
-fixture. The Web demo places the three hosted fields in Flutter decorations.
-All layout is in [lib/main.dart](lib/main.dart). Build-time settings are
-visible to the client. Keep server credentials out of the app.
+Use the registered origin. `localhost` and `127.0.0.1` may have different
+TapPay permissions. For native testing use a registered sandbox application
+ID or bundle ID in your test host, then replace `chrome` with its device ID.
+The default example identifiers may return TapPay status 12.
 
-## Offline tests
+- The first two settings enable cards. On Web enter only a TapPay sandbox
+  test card into the three frames. Native builds use the public test fixture
+  in `lib/main.dart`. Check validation with an expired date separately.
+- A merchant name and positive integer amount enable wallet preparation.
+  Supply an Apple Merchant ID for Apple Pay. Google Web merchant ID is
+  optional in sandbox. Configure the host and merchant as described in
+  the [main guide](../README.md).
+- For each eligible wallet, exercise cancellation and sandbox authorization
+  on a supported signed device or browser with a sandbox account. A readiness
+  check alone cannot verify a wallet prime. Use approved buttons in a live app.
+- iOS Google Pay and Android Apple Pay should return `unsupportedPlatform`.
+  No wallet sheet should appear during setup or for these combinations.
+- Record platform, SDK versions, error code or success and cancellation behavior.
+  Keep tokens, account identifiers, card data and client settings out of logs.
 
-Run these commands at the repository root. The Chrome tests use a local SDK
-stand-in and require no TapPay account.
+## Automated checks
+
+From the package root with Flutter, Chrome, Android SDK and Xcode installed,
+run the applicable commands.
 
 ```sh
 flutter pub get
 flutter analyze
 flutter test
-flutter test --platform chrome test/hosted_fields_test.dart
+flutter test --platform chrome
 cd example
 flutter test
 flutter build web --release
+flutter build apk --debug
+(cd android && ./gradlew :flutter_tappay_sdk_spaceshare:testDebugUnitTest)
+flutter build ios --simulator --debug
+(cd ios && xcodebuild test -workspace Runner.xcworkspace -scheme Runner \
+  -destination 'platform=iOS Simulator,id=YOUR_SIMULATOR_UDID' -only-testing:RunnerTests)
 ```
+
+Browser tests use a local provider fixture. Native suites exercise validation,
+platform channels, timeouts and callback ordering with simulated wallet results.
+Run the manual sandbox checks separately.

@@ -1,3 +1,6 @@
+@TestOn('vm')
+library;
+
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -8,7 +11,7 @@ void main() {
         File('ios/Classes/FlutterTapPaySdkPlugin.swift').readAsStringSync();
     final androidSource = File(
       'android/src/main/kotlin/kent/chien/flutter_tappay_sdk_spaceshare/'
-      'FlutterTapPaySdkPlugin.kt',
+      'TapPayCards.kt',
     ).readAsStringSync();
 
     expect(
@@ -26,12 +29,12 @@ void main() {
 
     expect(
       androidSource,
-      contains('tpdCard.createToken("UNKNOWN")'),
+      contains('client.createToken("UNKNOWN")'),
       reason: 'Android raw card data must continue using createToken().',
     );
     expect(
       androidSource,
-      isNot(contains('tpdCard.getPrime()')),
+      isNot(contains('client.getPrime()')),
       reason:
           'The Android raw-card flow must not switch to TPDForm.getPrime().',
     );
